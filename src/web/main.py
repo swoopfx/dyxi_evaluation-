@@ -91,26 +91,50 @@ _KNOWN_PAYLOAD_SECTIONS = frozenset(
 )
 
 
-def _validate_safe_user_id(value: str) -> str:
-    """Validate path-parameter `user_id` values and reject unsafe characters with HTTP 400."""
+def _validate_identifier(value: str, pattern: re.Pattern[str], error_message: str) -> str:
+    """Validate an identifier against an allowlist regex, rejecting traversal or bad chars."""
     cleaned = value.strip()
-    if not _SAFE_USER_ID_RE.fullmatch(cleaned) or ".." in cleaned:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="user_id contains invalid characters.",
-        )
+    if not pattern.fullmatch(cleaned) or ".." in cleaned:
+        raise ValueError(error_message)
     return cleaned
 
 
-def _validate_safe_game_id(value: str) -> str:
-    """Validate path-parameter `game_id` values and reject unsafe characters with HTTP 400."""
-    cleaned = value.strip()
-    if not _SAFE_GAME_NAME_RE.fullmatch(cleaned) or ".." in cleaned:
+def _validate_path_identifier(value: str, pattern: re.Pattern[str], error_message: str) -> str:
+    """Validate FastAPI path parameters and translate invalid values into HTTP 400."""
+    try:
+        return _validate_identifier(value, pattern, error_message)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+async def _run_bigquery_op(
+    fn: Any,
+    *,
+    action: str,
+    failure_detail: str,
+    **kwargs: Any,
+) -> Any:
+    """Execute a blocking BigQuery call off the event loop with uniform sanitized error handling."""
+    try:
+        return await asyncio.to_thread(fn, **kwargs)
+    except BigQueryConfigurationError:
+        logger.error("BigQuery configuration error while %s.", action)
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="game_id contains invalid characters.",
-        )
-    return cleaned
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Analytics storage service is not properly configured.",
+        ) from None
+    except BigQueryStoreError:
+        logger.error("BigQuery operation failed while %s.", action)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=failure_detail,
+        ) from None
+    except Exception:
+        logger.exception("Unexpected BigQuery error while %s.", action)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=failure_detail,
+        ) from None
 
 
 class EvaluationRequest(BaseModel):
@@ -124,30 +148,23 @@ class EvaluationRequest(BaseModel):
     @field_validator("user_id")
     @classmethod
     def _validate_user_id(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not _SAFE_USER_ID_RE.fullmatch(cleaned) or ".." in cleaned:
-            raise ValueError("user_id contains invalid characters.")
-        return cleaned
+        return _validate_identifier(value, _SAFE_USER_ID_RE, "user_id contains invalid characters.")
 
     @field_validator("game_name")
     @classmethod
     def _validate_game_name(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not _SAFE_GAME_NAME_RE.fullmatch(cleaned) or ".." in cleaned:
-            raise ValueError(
-                "game_name must be a single safe folder name (alphanumeric, '.', '_', '-')."
-            )
-        return cleaned
+        return _validate_identifier(
+            value,
+            _SAFE_GAME_NAME_RE,
+            "game_name must be a single safe folder name (alphanumeric, '.', '_', '-').",
+        )
 
     @field_validator("game_id")
     @classmethod
     def _validate_game_id(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        cleaned = value.strip()
-        if not _SAFE_GAME_NAME_RE.fullmatch(cleaned) or ".." in cleaned:
-            raise ValueError("game_id contains invalid characters.")
-        return cleaned
+        return _validate_identifier(value, _SAFE_GAME_NAME_RE, "game_id contains invalid characters.")
 
 
 class EvaluationResponse(BaseModel):
@@ -310,8 +327,12 @@ async def _fetch_evaluations(
         and sanitized error translation ensures both read endpoints enforce identical
         security guarantees.
     """
-    safe_user_id = _validate_safe_user_id(user_id)
-    safe_game_id = _validate_safe_game_id(game_id) if game_id is not None else None
+    safe_user_id = _validate_path_identifier(user_id, _SAFE_USER_ID_RE, "user_id contains invalid characters.")
+    safe_game_id = (
+        _validate_path_identifier(game_id, _SAFE_GAME_NAME_RE, "game_id contains invalid characters.")
+        if game_id is not None
+        else None
+    )
 
     client_ip = get_client_ip(request)
     rate_limiter.check(
@@ -320,33 +341,16 @@ async def _fetch_evaluations(
         window_seconds=settings.rate_limit_window_seconds,
     )
 
-    try:
-        records = await asyncio.to_thread(
-            read_evaluations_by_user,
-            user_id=safe_user_id,
-            game_id=safe_game_id,
-            limit=limit,
-            offset=offset,
-            cfg=settings,
-        )
-    except BigQueryConfigurationError:
-        logger.error("BigQuery configuration error while reading evaluations.")
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Analytics storage service is not properly configured.",
-        ) from None
-    except BigQueryStoreError:
-        logger.error("BigQuery query failure while reading evaluations.")
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Failed to retrieve evaluation records.",
-        ) from None
-    except Exception:
-        logger.exception("Unexpected BigQuery error while reading evaluations.")
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Failed to retrieve evaluation records.",
-        ) from None
+    records = await _run_bigquery_op(
+        read_evaluations_by_user,
+        action="reading evaluations",
+        failure_detail="Failed to retrieve evaluation records.",
+        user_id=safe_user_id,
+        game_id=safe_game_id,
+        limit=limit,
+        offset=offset,
+        cfg=settings,
+    )
 
     return EvaluationsReadResponse(
         user_id=safe_user_id,
@@ -551,36 +555,19 @@ def create_app() -> FastAPI:
         bq_inserted_counts: dict[str, int] | None = None
 
         if settings.bq_enabled and settings.bq_dataset_id:
-            try:
-                bq_result = await asyncio.to_thread(
-                    insert_evaluation_records,
-                    user_id=payload.user_id,
-                    game_id=resolved_game_id,
-                    evaluation_payload=validated_result,
-                    cfg=settings,
-                )
-                evaluation_id = bq_result.evaluation_id
-                created_at = bq_result.created_at
-                stored_in_bigquery = True
-                bq_inserted_counts = bq_result.inserted_counts
-            except BigQueryConfigurationError:
-                logger.error("BigQuery configuration error while persisting evaluation.")
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="Analytics storage service is not properly configured.",
-                ) from None
-            except BigQueryStoreError:
-                logger.error("BigQuery insertion failed for game '%s'.", payload.game_name)
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail="Failed to persist evaluation records.",
-                ) from None
-            except Exception:
-                logger.exception("Unexpected BigQuery error for game '%s'.", payload.game_name)
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail="Failed to persist evaluation records.",
-                ) from None
+            bq_result = await _run_bigquery_op(
+                insert_evaluation_records,
+                action=f"persisting evaluation for game '{payload.game_name}'",
+                failure_detail="Failed to persist evaluation records.",
+                user_id=payload.user_id,
+                game_id=resolved_game_id,
+                evaluation_payload=validated_result,
+                cfg=settings,
+            )
+            evaluation_id = bq_result.evaluation_id
+            created_at = bq_result.created_at
+            stored_in_bigquery = True
+            bq_inserted_counts = bq_result.inserted_counts
 
         return EvaluationResponse(
             evaluation_id=evaluation_id,
@@ -649,7 +636,9 @@ def create_app() -> FastAPI:
         user_id: str,
         request: Request,
     ) -> DeprecateEvaluationsResponse:
-        safe_user_id = _validate_safe_user_id(user_id)
+        safe_user_id = _validate_path_identifier(
+            user_id, _SAFE_USER_ID_RE, "user_id contains invalid characters."
+        )
 
         client_ip = get_client_ip(request)
         rate_limiter.check(
@@ -658,30 +647,13 @@ def create_app() -> FastAPI:
             window_seconds=settings.rate_limit_window_seconds,
         )
 
-        try:
-            updated_count = await asyncio.to_thread(
-                deprecate_user_evaluations,
-                user_id=safe_user_id,
-                cfg=settings,
-            )
-        except BigQueryConfigurationError:
-            logger.error("BigQuery configuration error while deprecating user evaluations.")
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Analytics storage service is not properly configured.",
-            ) from None
-        except BigQueryStoreError:
-            logger.error("BigQuery update failure while deprecating evaluations for user.")
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Failed to update evaluation deprecation status.",
-            ) from None
-        except Exception:
-            logger.exception("Unexpected BigQuery error while deprecating user evaluations.")
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Failed to update evaluation deprecation status.",
-            ) from None
+        updated_count = await _run_bigquery_op(
+            deprecate_user_evaluations,
+            action="deprecating evaluations for user",
+            failure_detail="Failed to update evaluation deprecation status.",
+            user_id=safe_user_id,
+            cfg=settings,
+        )
 
         return DeprecateEvaluationsResponse(
             user_id=safe_user_id,

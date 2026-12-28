@@ -1,31 +1,24 @@
-"""Production preflight & bootstrap script for Google Cloud Run deployments.
+"""One-time production deployment bootstrap script for Google Cloud Run.
 
 What:
-    Runs mandatory production readiness checks using root `config.py` (which loads
-    `.env` locally and Cloud Run environment variables / Secret Manager secrets in
-    production):
+    Designed to run ONCE per deployment (as a single-task Google Cloud Run Job
+    or Cloud Build pre-deploy step — NOT on every autoscaled container cold start):
       1. Inspects Google BigQuery to verify the configured dataset (database), all
          11 normalized evaluation tables, and the `is_deprecated` column exist. If
          missing, creates/migrates them automatically and re-verifies readiness.
       2. Verifies that `GEMINI_API_KEY`, `OPENAI_API_KEY`, and `DEEPSEEK_API_KEY`
          are all present and non-placeholder; if any key is missing, emits a Google
          Cloud Error Reporting structured error to stderr and exits non-zero.
-      3. Optionally starts the Uvicorn ASGI server bound to `0.0.0.0:$PORT` when
-         invoked with `--start-server` (the default Cloud Run container entrypoint).
 
 Why:
-    Google Cloud Run parses single-line JSON logs on stdout/stderr into Cloud
-    Logging severity levels and automatically ingests `ReportedErrorEvent` payloads
-    into Cloud Error Reporting. Failing fast with a non-zero exit code prevents a
-    misconfigured Cloud Run revision from passing startup probes or serving broken
-    traffic.
+    Running `prod_bootstrap.py` once at deployment time (via `cloudbuild.yaml` and a
+    Cloud Run Job with `--tasks=1 --max-retries=0`) avoids redundant BigQuery DDL
+    checks on every cold start / scale-out while blocking unhealthy revisions from
+    being deployed if BigQuery setup or LLM API keys fail validation.
 
 Usage:
-    # Run as a standalone preflight check or Google Cloud Run Job:
+    # Local / CI / Google Cloud Run Job (runs once and exits 0 or 1):
     uv run python scripts/prod_bootstrap.py
-
-    # Run as the Cloud Run Service container entrypoint (preflight + Uvicorn):
-    uv run python scripts/prod_bootstrap.py --start-server
 """
 
 from __future__ import annotations
@@ -158,10 +151,19 @@ def check_and_provision_bigquery(
         the normalized BigQuery schema before serving traffic, while existing deployments
         verify schema health without unnecessary DDL writes.
     """
+    if os.getenv("K_SERVICE") or os.getenv("CLOUD_RUN_JOB"):
+        if os.getenv("GOOGLE_APPLICATION_CREDENTIALS"):
+            log_cloud_event(
+                "WARNING",
+                "GOOGLE_APPLICATION_CREDENTIALS is set on Cloud Run; remove key files and rely on the attached Service Account identity (ADC).",
+                cfg=cfg,
+            )
+
     log_cloud_event(
         "INFO",
-        "Checking BigQuery dataset and table availability.",
+        "Checking BigQuery dataset and table availability via Application Default Credentials.",
         cfg=cfg,
+        auth_mode="application_default_credentials",
         bq_project_id=cfg.bq_project_id or cfg.gcs_project_id,
         bq_dataset_id=cfg.bq_dataset_id,
         bq_location=cfg.bq_location,
@@ -267,12 +269,6 @@ def run_bootstrap(
             cfg=active_cfg,
         )
 
-    summary = {
-        "bigquery": bq_status,
-        "llm_keys_present": llm_keys,
-        "gcs_bucket_configured": bool(active_cfg.gcs_bucket_name),
-        "api_auth_required": active_cfg.require_api_key,
-    }
     log_cloud_event(
         "INFO",
         "Production bootstrap checks passed; service is ready for Cloud Run traffic.",
@@ -281,73 +277,33 @@ def run_bootstrap(
             "dataset_fqn": bq_status["dataset_fqn"],
             "provisioned": bq_status["provisioned"],
             "llm_keys_present": llm_keys,
-            "gcs_bucket_configured": summary["gcs_bucket_configured"],
+            "gcs_bucket_configured": bool(active_cfg.gcs_bucket_name),
         },
     )
-    return summary
-
-
-def _exec_uvicorn(cfg: Config) -> None:
-    """Replace current process with Uvicorn listening on Cloud Run's `$PORT` (default 8080)."""
-    bind_host = os.getenv("HOST", "0.0.0.0")
-    bind_port = os.getenv("PORT", str(cfg.port))
-    log_cloud_event(
-        "INFO",
-        f"Starting Uvicorn ASGI server on {bind_host}:{bind_port}.",
-        cfg=cfg,
-        bind_host=bind_host,
-        bind_port=int(bind_port),
-    )
-    os.execv(
-        sys.executable,
-        [
-            sys.executable,
-            "-m",
-            "uvicorn",
-            "web.main:app",
-            "--host",
-            bind_host,
-            "--port",
-            str(bind_port),
-            "--proxy-headers",
-            "--forwarded-allow-ips",
-            "*",
-        ],
-    )
+    return {
+        "bigquery": bq_status,
+        "llm_keys_present": llm_keys,
+        "gcs_bucket_configured": bool(active_cfg.gcs_bucket_name),
+        "api_auth_required": active_cfg.require_api_key,
+    }
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Google Cloud Run production bootstrap: verify/create BigQuery schema and validate LLM keys."
-    )
-    parser.add_argument(
-        "--start-server",
-        action="store_true",
-        help="Start Uvicorn bound to 0.0.0.0:$PORT after all bootstrap checks succeed.",
-    )
-    args = parser.parse_args()
+    """Execute one-time deployment bootstrap checks and exit 0 on success or 1 on failure."""
+    argparse.ArgumentParser(
+        description="One-time Google Cloud Run deployment bootstrap: verify/create BigQuery schema and validate LLM keys."
+    ).parse_args()
 
     try:
         run_bootstrap(cfg=config)
-    except (BootstrapValidationError, BigQueryStoreError) as exc:
-        log_cloud_event(
-            "CRITICAL",
-            str(exc),
-            cfg=config,
-            error=exc,
-        )
-        return 1
     except Exception as exc:
-        log_cloud_event(
-            "CRITICAL",
-            f"Unexpected fatal error during production bootstrap: {exc}",
-            cfg=config,
-            error=exc,
+        msg = (
+            str(exc)
+            if isinstance(exc, (BootstrapValidationError, BigQueryStoreError))
+            else f"Unexpected fatal error during production bootstrap: {exc}"
         )
+        log_cloud_event("CRITICAL", msg, cfg=config, error=exc)
         return 1
-
-    if args.start_server:
-        _exec_uvicorn(config)
 
     return 0
 

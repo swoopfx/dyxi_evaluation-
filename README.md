@@ -39,7 +39,7 @@ flowchart LR
 
 1. A client sends `POST /evaluate` with `user_id`, `game_name`, optional `game_id` (defaults to `game_name`), and `game_payload`.
 2. FastAPI authenticates `X-API-Key`, applies per-IP/user rate limits, and validates payload byte size and JSON nesting depth.
-3. `read_gcs_folder_recursive(game_name)` recursively reads all supported documents (`.pdf`, `.docx`, `.md`, and any plain-text file) in the matching GCS folder and all subfolders. Metric/rubric files are routed to `game_metric_evaluation` while general game documents go to `game_info`.
+3. `read_gcs_folder_recursive(game_name)` recursively reads all supported documents (`.pdf`, `.docx`, `.pptx`, `.xlsx`, `.html`, `.csv`, `.md`, and plain text) in the matching GCS folder and all subfolders using **Docling** (zero chunking, `TableFormerMode.ACCURATE` for unbroken tables, `do_formula_enrichment=True` for LaTeX formulas) exported as clean full-context Markdown. Metric/rubric files are routed to `game_metric_evaluation` while general game documents go to `game_info`.
 4. `acall_llm` sends the static `SYSTEM_PROMPT` and variable-rendered `USER_PROMPT_TEMPLATE` through a `litellm.Router` configured with `gemini/gemini-3.5-flash-lite` as **primary** and `openai/gpt-6-luna` + `deepseek/deepseek-v4-flash` as a `**least-busy` fallback pool**.
 5. The LLM response is parsed and validated against the four required top-level keys (`user_challenge`, `evaluation`, `resolution`, `reason`), normalized across common LLM list variations, and inserted into 11 connected BigQuery tables with `user_id`, `game_id`, `created_at` (UTC), and `is_deprecated = FALSE`.
 
@@ -136,15 +136,19 @@ Copy [.env.example](.env.example) to `.env` and fill in your credentials and lim
 | `GCS_MAX_FILES` | `50` | Maximum files extracted per game folder |
 | `GCS_MAX_FILE_SIZE_BYTES` | `10485760` (10 MiB) | Max per-file size checked before download |
 | `GCS_MAX_TOTAL_BYTES` | `52428800` (50 MiB) | Max total bytes downloaded per request |
-| `GCS_MAX_CONTEXT_CHARS` | `120000` | Max extracted characters passed to the LLM |
+| `GCS_MAX_CONTEXT_CHARS` | `1000000` (`0` = unlimited) | Full-context Markdown character budget (truncates only on safe non-table/non-formula boundaries if exceeded) |
+| `DOCLING_DO_TABLE_STRUCTURE` | `true` | Enable Docling TableFormer table structure reconstruction |
+| `DOCLING_TABLE_MODE` | `accurate` | `TableFormerMode.ACCURATE` (`accurate` or `fast`) for zero broken tables |
+| `DOCLING_DO_FORMULA_ENRICHMENT` | `true` | Extract mathematical & scoring formulas as LaTeX in Markdown |
+| `DOCLING_DO_OCR` | `false` | Optional OCR toggle for scanned PDFs |
+| `DOCLING_DOCUMENT_TIMEOUT` | `120.0` | Per-document Docling conversion timeout in seconds |
+| `DOCLING_ARTIFACTS_PATH` | `None` | Optional path to pre-downloaded Docling model artifacts for fast Cloud Run cold starts |
 | `GCS_MAX_PDF_PAGES` | `200` | Max pages extracted per PDF |
 | `GCS_MAX_DOCX_UNCOMPRESSED_BYTES` | `26214400` (25 MiB) | Zip-bomb ceiling for `.docx` extraction |
 | `GCS_DOWNLOAD_TIMEOUT` | `30.0` | Per-blob download timeout in seconds |
-| `BQ_PROJECT_ID` | `GCS_PROJECT_ID` | GCP project ID for BigQuery |
+| `BQ_PROJECT_ID` | `GCS_PROJECT_ID` / ADC | GCP project ID for BigQuery (authenticates via Cloud Run Service Account ADC, no key files) |
 | `BQ_DATASET_ID` | `None` | Target BigQuery dataset (e.g. `dyxi_evaluations`) |
-| `BQ_LOCATION` | `US` | BigQuery dataset & query location (`US`, `EU`, etc.) |
-| `BQ_CREDENTIALS_PATH` | `GCS_CREDENTIALS_PATH` | Optional Service Account JSON path (leave blank on Cloud Run to use ADC) |
-| `BQ_CREDENTIALS_JSON` | `None` | Optional inline Service Account JSON (for Cloud Run Secret Manager env injection) |
+| `BQ_LOCATION` | `US` | BigQuery dataset & query location (`US`, `EU`, `europe-west4`, etc.) |
 | `BQ_QUERY_TIMEOUT` | `60.0` | Timeout in seconds for BigQuery DDL and query jobs |
 | `BQ_ENABLED` | `true` | Automatically insert `/evaluate` outputs into BigQuery |
 | `API_KEY` | `None` | Shared secret verified against `X-API-Key` header |
@@ -189,50 +193,54 @@ uv run uvicorn web.main:app --host 0.0.0.0 --port 8000 --workers 4
 
 Interactive OpenAPI (Swagger) documentation is available at `http://127.0.0.1:8000/docs`.
 
-### Step 3: Production Bootstrap & Google Cloud Run Deployment
+### Step 3: One-Time Production Bootstrap & Google Cloud Run Deployment
 
-Use [scripts/prod_bootstrap.py](scripts/prod_bootstrap.py) in production to:
-1. Check whether the BigQuery dataset (`BQ_DATASET_ID`), all 11 normalized tables, and the `is_deprecated` column exist — and automatically create/migrate them if missing.
-2. Verify that `GEMINI_API_KEY`, `OPENAI_API_KEY`, and `DEEPSEEK_API_KEY` are configured (and non-placeholder), failing fast with a non-zero exit code and a Google Cloud Error Reporting structured JSON error on `stderr` if any key is missing.
-3. Optionally start Uvicorn bound to `0.0.0.0:$PORT` (`--start-server`) with `--proxy-headers` for Cloud Run.
+> For the complete step-by-step GCP architecture, IAM roles, Secret Manager setup, Cloud Run tuning, verification runbook, rollback procedure, and troubleshooting guide, see **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)**.
+
+[scripts/prod_bootstrap.py](scripts/prod_bootstrap.py) is a **one-shot deployment bootstrap script** designed to run **once per deployment** (via a single-task Google Cloud Run Job in [cloudbuild.yaml](cloudbuild.yaml)), **not** on every autoscaled container cold start:
+1. Checks whether the BigQuery dataset (`BQ_DATASET_ID`), all 11 normalized tables, and the `is_deprecated` column exist — and automatically creates/migrates them if missing.
+2. Verifies that `GEMINI_API_KEY`, `OPENAI_API_KEY`, and `DEEPSEEK_API_KEY` are configured (and non-placeholder), failing fast with a non-zero exit code and a Google Cloud Error Reporting structured JSON error on `stderr` if any key is missing.
 
 ```powershell
-# Run standalone preflight check (exits 0 on success, 1 on missing keys or BigQuery errors)
+# Run locally or inside a one-time Cloud Run Job (exits 0 on success, 1 on failure)
 uv run python scripts/prod_bootstrap.py
-
-# Run preflight check and start the Cloud Run ASGI server on $PORT
-uv run python scripts/prod_bootstrap.py --start-server
 ```
 
-#### Deploying to Google Cloud Run (Recommended IAM & Secret Manager Setup)
+#### Deploying to Google Cloud Run (Bootstrap Runs Once Per Deployment)
 1. **Grant the Cloud Run runtime Service Account** least-privilege IAM roles (no JSON key files needed — Cloud Run uses Application Default Credentials automatically):
    - `roles/bigquery.dataEditor` (read/write tables and create dataset/tables)
    - `roles/bigquery.jobUser` (run BigQuery DDL, SELECT JOIN, and DML UPDATE jobs)
    - `roles/storage.objectViewer` (read game documentation from GCS)
    - `roles/secretmanager.secretAccessor` (read LLM and API secrets)
-2. **Deploy the Cloud Run Service** (uses [Dockerfile](Dockerfile) which runs `scripts/prod_bootstrap.py --start-server`):
+2. **Deploy via [cloudbuild.yaml](cloudbuild.yaml)** (builds image -> executes `dyxi-ingest-bootstrap` Cloud Run Job **once** with `--tasks 1 --max-retries 0 --wait` -> deploys `dyxi-ingest` Cloud Run Service running Uvicorn only if bootstrap succeeds):
    ```bash
-   gcloud run deploy dyxi-ingest \
-     --source . \
-     --region europe-west1 \
-     --service-account dyxi-ingest-sa@YOUR_PROJECT_ID.iam.gserviceaccount.com \
-     --set-env-vars "GCS_BUCKET_NAME=your-bucket,GCS_PROJECT_ID=YOUR_PROJECT_ID,BQ_PROJECT_ID=YOUR_PROJECT_ID,BQ_DATASET_ID=dyxi_evaluations,BQ_LOCATION=EU,REQUIRE_API_KEY=true" \
-     --set-secrets "GEMINI_API_KEY=gemini-api-key:latest,OPENAI_API_KEY=openai-api-key:latest,DEEPSEEK_API_KEY=deepseek-api-key:latest,API_KEY=dyxi-api-key:latest" \
-     --port 8080 \
-     --no-allow-unauthenticated
+   gcloud builds submit --config cloudbuild.yaml \
+     --substitutions=_REGION=europe-west1,_GCS_BUCKET_NAME=your-bucket,_BQ_DATASET_ID=dyxi_evaluations,_BQ_LOCATION=EU
    ```
-3. **Optional — Run as a one-off Cloud Run Job** before rolling out a new revision:
+3. **Or run the two-step manual deploy** (Bootstrap Job once, then Service):
    ```bash
+   IMAGE="europe-west1-docker.pkg.dev/YOUR_PROJECT_ID/dyxi-ingest/dyxi-ingest:v1"
+   gcloud builds submit --tag "$IMAGE" .
+
+   # Step A: Execute prod_bootstrap.py ONCE as a Cloud Run Job
    gcloud run jobs deploy dyxi-ingest-bootstrap \
-     --source . \
-     --region europe-west1 \
+     --image "$IMAGE" --region europe-west1 \
      --service-account dyxi-ingest-sa@YOUR_PROJECT_ID.iam.gserviceaccount.com \
-     --command "python" \
-     --args "scripts/prod_bootstrap.py" \
-     --set-env-vars "BQ_PROJECT_ID=YOUR_PROJECT_ID,BQ_DATASET_ID=dyxi_evaluations,BQ_LOCATION=EU" \
-     --set-secrets "GEMINI_API_KEY=gemini-api-key:latest,OPENAI_API_KEY=openai-api-key:latest,DEEPSEEK_API_KEY=deepseek-api-key:latest"
+     --command python --args scripts/prod_bootstrap.py \
+     --tasks 1 --max-retries 0 \
+     --set-env-vars "GCS_BUCKET_NAME=your-bucket,GCS_PROJECT_ID=YOUR_PROJECT_ID,BQ_PROJECT_ID=YOUR_PROJECT_ID,BQ_DATASET_ID=dyxi_evaluations,BQ_LOCATION=EU,REQUIRE_API_KEY=true" \
+     --set-secrets "GEMINI_API_KEY=gemini-api-key:latest,OPENAI_API_KEY=openai-api-key:latest,DEEPSEEK_API_KEY=deepseek-api-key:latest,API_KEY=dyxi-api-key:latest"
 
    gcloud run jobs execute dyxi-ingest-bootstrap --region europe-west1 --wait
+
+   # Step B: Deploy the Cloud Run Service ONLY after Step A succeeds
+   gcloud run deploy dyxi-ingest \
+     --image "$IMAGE" --region europe-west1 \
+     --service-account dyxi-ingest-sa@YOUR_PROJECT_ID.iam.gserviceaccount.com \
+     --port 8080 \
+     --set-env-vars "GCS_BUCKET_NAME=your-bucket,GCS_PROJECT_ID=YOUR_PROJECT_ID,BQ_PROJECT_ID=YOUR_PROJECT_ID,BQ_DATASET_ID=dyxi_evaluations,BQ_LOCATION=EU,REQUIRE_API_KEY=true" \
+     --set-secrets "GEMINI_API_KEY=gemini-api-key:latest,OPENAI_API_KEY=openai-api-key:latest,DEEPSEEK_API_KEY=deepseek-api-key:latest,API_KEY=dyxi-api-key:latest" \
+     --no-allow-unauthenticated
    ```
 
 ### Step 4: Keep `requirements.txt` Synchronized After Adding Packages
@@ -269,11 +277,11 @@ $headers = @{
 
 $body = @{
     user_id      = "child_101"
+    child_age    = 8
     game_name    = "phoneme_dash"
     game_id      = "phoneme_dash_v1"   # optional; defaults to game_name
     game_payload = @{
         child_info = @{
-            age_years        = 8
             grade            = 3
             primary_language = "English"
         }

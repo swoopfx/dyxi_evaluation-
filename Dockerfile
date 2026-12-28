@@ -1,8 +1,13 @@
 # syntax=docker/dockerfile:1
 # Production container image for Google Cloud Run deployment of dyxi_ingest.
-# Uses uv for reproducible installs, runs as a non-root user, and executes
-# `scripts/prod_bootstrap.py --start-server` so BigQuery schema readiness and
-# LLM API keys are validated before accepting traffic on Cloud Run's $PORT.
+#
+# Architecture Note (One-Time Deployment Bootstrap):
+#   This image serves BOTH:
+#     1. The one-time Cloud Run Job (`dyxi-ingest-bootstrap`), invoked ONCE at
+#        deployment time with `python scripts/prod_bootstrap.py` (see `cloudbuild.yaml`).
+#     2. The autoscaling Cloud Run Service (`dyxi-ingest`), whose default CMD
+#        below runs Uvicorn directly so `prod_bootstrap.py` does NOT re-run on
+#        every cold start or horizontal scale-out instance.
 
 FROM python:3.15-slim AS runtime
 
@@ -18,7 +23,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.14.0 /uv /usr/local/bin/uv
 
 WORKDIR /app
 
-# Copy dependency manifests first to leverage Docker layer caching.
+# Copy dependency manifests and application source.
 COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
 COPY config.py ./config.py
@@ -37,6 +42,7 @@ ENV PATH="/app/.venv/bin:$PATH"
 
 EXPOSE 8080
 
-# Execute Cloud Run bootstrap checks (BigQuery dataset/tables + LLM keys),
-# then exec Uvicorn bound to 0.0.0.0:$PORT.
-CMD ["python", "scripts/prod_bootstrap.py", "--start-server"]
+# Start Uvicorn directly as PID 1 bound to Cloud Run's $PORT (default 8080).
+# `scripts/prod_bootstrap.py` is executed once at deploy time via a Cloud Run Job
+# before this service revision is deployed (see `cloudbuild.yaml`).
+CMD ["sh", "-c", "exec uvicorn web.main:app --host 0.0.0.0 --port \"${PORT:-8080}\" --proxy-headers --forwarded-allow-ips='*'"]

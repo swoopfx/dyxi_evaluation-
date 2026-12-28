@@ -31,10 +31,10 @@ from dyxi_ingest.gcs_reader import (
     ExtractedDocument,
     GCSConfigurationError,
     GCSFolderContext,
-    GCSFolderNotFoundError,
     GCSReaderError,
     InvalidFolderNameError,
     SkippedFile,
+    get_docling_converter,
     read_gcs_folder_recursive,
 )
 from dyxi_ingest.llm import acall_llm, build_messages, call_llm, create_llm_router, get_llm_router
@@ -53,7 +53,6 @@ __all__ = [
     "ExtractedDocument",
     "GCSConfigurationError",
     "GCSFolderContext",
-    "GCSFolderNotFoundError",
     "GCSReaderError",
     "InvalidFolderNameError",
     "NormalizedEvaluationRecords",
@@ -70,6 +69,7 @@ __all__ = [
     "deprecate_user_evaluations",
     "ensure_bigquery_tables",
     "format_evaluation_variables",
+    "get_docling_converter",
     "get_llm_router",
     "insert_evaluation_records",
     "inspect_bigquery_schema",

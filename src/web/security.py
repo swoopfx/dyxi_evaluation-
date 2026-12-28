@@ -109,14 +109,9 @@ def get_client_ip(request: Request) -> str:
 
 def _measure_nesting_depth(value: Any, current_depth: int = 1) -> int:
     """Compute maximum nesting depth of dicts/lists to defend against deeply nested JSON DoS."""
-    if isinstance(value, dict):
-        if not value:
-            return current_depth
-        return max(_measure_nesting_depth(v, current_depth + 1) for v in value.values())
-    if isinstance(value, list):
-        if not value:
-            return current_depth
-        return max(_measure_nesting_depth(v, current_depth + 1) for v in value)
+    if isinstance(value, (dict, list)):
+        children = value.values() if isinstance(value, dict) else value
+        return max((_measure_nesting_depth(v, current_depth + 1) for v in children), default=current_depth)
     return current_depth
 
 

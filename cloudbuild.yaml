@@ -1,0 +1,139 @@
+# Google Cloud Build deployment pipeline for dyxi_ingest on Google Cloud Run.
+#
+# Architecture guarantees:
+#   1. Zero credential files: Both the bootstrap Job and the Cloud Run Service
+#      authenticate to BigQuery & GCS exclusively via the attached runtime Service
+#      Account identity (Application Default Credentials / google.auth.default()).
+#   2. One-time bootstrap per deployment: `scripts/prod_bootstrap.py` executes ONCE
+#      via Cloud Run Job (`--tasks 1 --max-retries 0 --wait`) BEFORE updating the
+#      live Service — never on autoscaled Service cold starts.
+#   3. Safe image tagging: Uses `${BUILD_ID}` (always populated for both manual
+#      `gcloud builds submit` and Git triggers) instead of trigger-only `${COMMIT_SHA}`.
+
+substitutions:
+  _REGION: europe-west4
+  _AR_REPO: dyxi-ingest
+  _SERVICE_NAME: dyxi-ingest
+  _BOOTSTRAP_JOB_NAME: dyxi-ingest-bootstrap
+  _RUNTIME_SA: dyxi-ingest-sa@${PROJECT_ID}.iam.gserviceaccount.com
+  _GCS_BUCKET_NAME: your-gcs-bucket-name
+  _GCS_BASE_PREFIX: ""
+  _BQ_DATASET_ID: game_evaluation_stage
+  _BQ_LOCATION: europe-west4
+  _MIN_INSTANCES: "0"
+  _MAX_INSTANCES: "10"
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+
+steps:
+  # 1. Build production container image from Dockerfile (runs Uvicorn directly)
+  - name: gcr.io/cloud-builders/docker
+    id: build-image
+    args:
+      - build
+      - -t
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_SERVICE_NAME}:${BUILD_ID}"
+      - -t
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_SERVICE_NAME}:latest"
+      - .
+
+  # 2. Push versioned and latest tags to Artifact Registry
+  - name: gcr.io/cloud-builders/docker
+    id: push-image
+    waitFor: ["build-image"]
+    args:
+      - push
+      - --all-tags
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_SERVICE_NAME}"
+
+  # 3. Upsert one-time bootstrap Cloud Run Job (ADC identity, tasks=1, max-retries=0)
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    id: deploy-bootstrap-job
+    waitFor: ["push-image"]
+    entrypoint: gcloud
+    args:
+      - run
+      - jobs
+      - deploy
+      - "${_BOOTSTRAP_JOB_NAME}"
+      - --image
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_SERVICE_NAME}:${BUILD_ID}"
+      - --region
+      - "${_REGION}"
+      - --service-account
+      - "${_RUNTIME_SA}"
+      - --command
+      - python
+      - --args
+      - scripts/prod_bootstrap.py
+      - --tasks
+      - "1"
+      - --max-retries
+      - "0"
+      - --task-timeout
+      - "300s"
+      - --memory
+      - "512Mi"
+      - --cpu
+      - "1"
+      - --set-env-vars
+      - "GCS_BUCKET_NAME=${_GCS_BUCKET_NAME},GCS_BASE_PREFIX=${_GCS_BASE_PREFIX},GCS_PROJECT_ID=${PROJECT_ID},BQ_PROJECT_ID=${PROJECT_ID},BQ_DATASET_ID=${_BQ_DATASET_ID},BQ_LOCATION=${_BQ_LOCATION},BQ_ENABLED=true,REQUIRE_API_KEY=true"
+      - --set-secrets
+      - "GEMINI_API_KEY=gemini-api-key:latest,OPENAI_API_KEY=openai-api-key:latest,DEEPSEEK_API_KEY=deepseek-api-key:latest,API_KEY=dyxi-api-key:latest"
+
+  # 4. Execute `prod_bootstrap.py` ONCE (`--wait`):
+  #    - Verifies/creates BigQuery dataset, all 11 tables, and `is_deprecated` via ADC
+  #    - Validates GEMINI_API_KEY, OPENAI_API_KEY, DEEPSEEK_API_KEY
+  #    - Fails build with Cloud Error Reporting JSON BEFORE touching the live Service
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    id: run-bootstrap-once
+    waitFor: ["deploy-bootstrap-job"]
+    entrypoint: gcloud
+    args:
+      - run
+      - jobs
+      - execute
+      - "${_BOOTSTRAP_JOB_NAME}"
+      - --region
+      - "${_REGION}"
+      - --wait
+
+  # 5. Deploy autoscaling Cloud Run Service ONLY after bootstrap succeeds
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    id: deploy-service
+    waitFor: ["run-bootstrap-once"]
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - "${_SERVICE_NAME}"
+      - --image
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_SERVICE_NAME}:${BUILD_ID}"
+      - --region
+      - "${_REGION}"
+      - --service-account
+      - "${_RUNTIME_SA}"
+      - --port
+      - "8080"
+      - --memory
+      - "4Gi"
+      - --cpu
+      - "2"
+      - --timeout
+      - "300"
+      - --concurrency
+      - "10"
+      - --min-instances
+      - "${_MIN_INSTANCES}"
+      - --max-instances
+      - "${_MAX_INSTANCES}"
+      - --set-env-vars
+      - "GCS_BUCKET_NAME=${_GCS_BUCKET_NAME},GCS_BASE_PREFIX=${_GCS_BASE_PREFIX},GCS_PROJECT_ID=${PROJECT_ID},GCS_MAX_CONTEXT_CHARS=1000000,DOCLING_DO_TABLE_STRUCTURE=true,DOCLING_TABLE_MODE=accurate,DOCLING_DO_FORMULA_ENRICHMENT=true,BQ_PROJECT_ID=${PROJECT_ID},BQ_DATASET_ID=${_BQ_DATASET_ID},BQ_LOCATION=${_BQ_LOCATION},BQ_ENABLED=true,REQUIRE_API_KEY=true"
+      - --set-secrets
+      - "GEMINI_API_KEY=gemini-api-key:latest,OPENAI_API_KEY=openai-api-key:latest,DEEPSEEK_API_KEY=deepseek-api-key:latest,API_KEY=dyxi-api-key:latest"
+      - --no-allow-unauthenticated
+
+images:
+  - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_SERVICE_NAME}:${BUILD_ID}"
+  - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_SERVICE_NAME}:latest"

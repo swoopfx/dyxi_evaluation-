@@ -65,23 +65,31 @@ class Config(BaseSettings):
     gcs_max_file_size_bytes: int = 10 * 1024 * 1024  # 10 MiB per file
     # 50 MiB total downloaded per request
     gcs_max_total_bytes: int = 50 * 1024 * 1024
-    gcs_max_context_chars: int = 120_000
+    # Generous full-context window budget (1,000,000 chars; set to 0 for unlimited)
+    # so full game docs, tables, and formulas fit without chunking or breaking tables.
+    gcs_max_context_chars: int = 1_000_000
     gcs_max_pdf_pages: int = 200
     gcs_max_docx_uncompressed_bytes: int = 25 * \
         1024 * 1024  # 25 MiB zip-bomb ceiling
     gcs_download_timeout: float = 30.0
 
+    # --- Docling Full-Document Extraction Settings (No Chunking) ---
+    # Accurate TableFormer mode + formula enrichment preserve complex tables and
+    # mathematical/scoring formulas verbatim as Markdown for LLM evaluation.
+    docling_do_table_structure: bool = True
+    docling_table_mode: str = "accurate"  # "accurate" or "fast"
+    docling_do_formula_enrichment: bool = True
+    docling_do_ocr: bool = False
+    docling_document_timeout: float = 120.0
+    docling_artifacts_path: str | None = None
+
     # --- Google BigQuery Configuration ---
-    # `bq_project_id` and `bq_credentials_path` fall back to GCS equivalents when omitted
-    # so single-project GCP deployments only need to configure credentials once.
-    # On Google Cloud Run, leave `bq_credentials_path` and `bq_credentials_json` blank to
-    # authenticate via the attached Cloud Run Service Account (Application Default Credentials),
-    # or inject a Secret Manager JSON payload into `bq_credentials_json`.
+    # Authenticates exclusively via Google Cloud Run's built-in Service Account
+    # identity (Application Default Credentials / `google.auth.default()`) with
+    # zero credential files. For local dev, run `gcloud auth application-default login`.
     bq_project_id: str | None = None
     bq_dataset_id: str | None = None
     bq_location: str = "US"
-    bq_credentials_path: str | None = None
-    bq_credentials_json: str | None = None
     bq_query_timeout: float = 60.0
     bq_enabled: bool = True
 
