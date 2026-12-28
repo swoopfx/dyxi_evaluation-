@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS `{{PROJECT_ID}}.{{DATASET_ID}}.evaluations` (
   user_id STRING NOT NULL OPTIONS (description = 'Identifier of the child/user evaluated.'),
   game_id STRING NOT NULL OPTIONS (description = 'Identifier or name of the game evaluated.'),
   created_at TIMESTAMP NOT NULL OPTIONS (description = 'UTC timestamp when the evaluation was recorded.'),
+  is_deprecated BOOL DEFAULT FALSE NOT NULL OPTIONS (description = 'Soft-deprecation flag, defaults to FALSE and can be updated to TRUE later.'),
   overall_assessment STRING OPTIONS (description = 'evaluation.overall_assessment narrative.'),
   age_consideration STRING OPTIONS (description = 'evaluation.age_consideration narrative.'),
   learning_progress_status STRING OPTIONS (description = 'evaluation.learning_progress.status value.'),
@@ -39,6 +40,14 @@ CREATE TABLE IF NOT EXISTS `{{PROJECT_ID}}.{{DATASET_ID}}.evaluations` (
 PARTITION BY DATE(created_at)
 CLUSTER BY user_id, game_id
 OPTIONS (description = 'Root table storing one record per child gameplay evaluation.');
+
+-- Idempotent migration for existing deployments created before is_deprecated was added:
+ALTER TABLE `{{PROJECT_ID}}.{{DATASET_ID}}.evaluations`
+ADD COLUMN IF NOT EXISTS is_deprecated BOOL
+OPTIONS (description = 'Soft-deprecation flag, defaults to FALSE and can be updated to TRUE later.');
+
+ALTER TABLE `{{PROJECT_ID}}.{{DATASET_ID}}.evaluations`
+ALTER COLUMN is_deprecated SET DEFAULT FALSE;
 
 -- ----------------------------------------------------------------------------
 -- 2. List Table: user_challenges (from `user_challenge[]`)

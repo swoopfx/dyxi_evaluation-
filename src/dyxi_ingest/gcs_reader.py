@@ -1,3 +1,18 @@
+"""Secure recursive Google Cloud Storage (GCS) document extractor.
+
+What:
+    Lists all objects recursively inside a named GCS folder (and every nested
+    subfolder), downloads supported documents in-memory, extracts text from PDF,
+    DOCX, Markdown, and arbitrary text files, and packages them into an XML-fenced
+    context window for LLM evaluation.
+
+Why:
+    Game documentation and metric rubrics live in GCS folders keyed by `game_name`.
+    Extracting them in-memory with strict path validation, size/page/zip-bomb caps,
+    and prompt-injection boundary fencing prevents path traversal, OOM/DoS attacks,
+    secret leakage, and indirect prompt injection from untrusted documents.
+"""
+
 from __future__ import annotations
 
 import io
@@ -107,6 +122,8 @@ BLOCKED_EXTENSIONS: frozenset[str] = frozenset(
     }
 )
 
+# Heuristic keywords used to route metric/rubric documents into Section 3
+# (`game_metric_evaluation`) while keeping general game docs in Section 2 (`game_info`).
 _METRIC_DOC_KEYWORDS: tuple[str, ...] = (
     "metric",
     "metrics",
@@ -118,6 +135,7 @@ _METRIC_DOC_KEYWORDS: tuple[str, ...] = (
     "formula",
 )
 
+# Zip-bomb safety ceilings applied before `python-docx` unpacks XML entries in memory.
 _MAX_DOCX_ZIP_ENTRIES = 1000
 _MAX_DOCX_COMPRESSION_RATIO = 100.0
 
@@ -255,6 +273,12 @@ def sanitize_untrusted_text(text: str) -> str:
 
 
 def _format_documents_as_context(documents: list[ExtractedDocument]) -> str:
+    """Wrap extracted documents in explicit `<untrusted_document>` XML boundaries.
+
+    Why:
+        Delimiting retrieved document text and prefixing a boundary reminder mitigates
+        indirect prompt injection if a stored PDF/MD/DOCX contains adversarial text.
+    """
     if not documents:
         return ""
     header = (
@@ -275,6 +299,12 @@ def _format_documents_as_context(documents: list[ExtractedDocument]) -> str:
 
 
 def _extract_pdf_text(data: bytes, *, max_pages: int) -> tuple[str, bool]:
+    """Extract text from PDF bytes in memory up to `max_pages`.
+
+    Why:
+        Verifies the `%PDF-` magic header, rejects encrypted PDFs cleanly, and caps
+        extracted pages so malformed or massive PDFs cannot stall the server.
+    """
     if not data.lstrip().startswith(b"%PDF-"):
         raise ValueError("Invalid PDF header.")
 
@@ -323,6 +353,13 @@ def _validate_docx_archive(data: bytes, *, max_uncompressed_bytes: int) -> None:
 
 
 def _extract_docx_text(data: bytes, *, max_uncompressed_bytes: int) -> str:
+    """Extract paragraph and table text from a DOCX file strictly in memory.
+
+    Why:
+        Game evaluation rubrics frequently store age brackets and scoring thresholds
+        in Word tables, so extracting both `paragraphs` and `tables` prevents losing
+        rubric criteria while `_validate_docx_archive` blocks zip-bomb payloads first.
+    """
     _validate_docx_archive(data, max_uncompressed_bytes=max_uncompressed_bytes)
 
     document = DocxDocument(io.BytesIO(data))
@@ -345,7 +382,12 @@ def _extract_docx_text(data: bytes, *, max_uncompressed_bytes: int) -> str:
 
 
 def _looks_like_text(data: bytes) -> bool:
-    """Heuristically check whether an unknown file payload is plain text."""
+    """Heuristically detect whether an unknown or extensionless blob is plain text.
+
+    Why:
+        Supports arbitrary text files in GCS (even without extensions or with generic
+        `application/octet-stream` MIME types) while rejecting binary garbage.
+    """
     if not data:
         return True
     sample = data[:8192]
@@ -370,6 +412,7 @@ def _looks_like_text(data: bytes) -> bool:
 
 
 def _decode_text_bytes(data: bytes) -> str:
+    """Decode text bytes trying UTF-8 BOM, UTF-8, UTF-16, and Latin-1 in order."""
     for encoding in ("utf-8-sig", "utf-8", "utf-16", "latin-1"):
         try:
             return data.decode(encoding)
@@ -421,6 +464,13 @@ def _extract_file_content(
 
 
 def _create_gcs_client(cfg: Config) -> storage.Client:
+    """Instantiate a GCS client from an explicit service account JSON or GCP ADC.
+
+    Why:
+        Supporting both explicit `GCS_CREDENTIALS_PATH` (for local dev) and
+        Application Default Credentials (for Cloud Run / GKE / Compute Engine)
+        avoids embedding static keys in production deployments.
+    """
     if cfg.gcs_credentials_path:
         cred_path = Path(cfg.gcs_credentials_path).expanduser().resolve()
         if not cred_path.is_file():

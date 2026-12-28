@@ -1,8 +1,23 @@
+"""Prompt templates and variable formatters for child gameplay evaluations.
+
+What:
+    Defines the static `SYSTEM_PROMPT`, the parameterized `USER_PROMPT_TEMPLATE`
+    (with six structured sections), and `format_evaluation_variables` to normalize
+    caller inputs before invoking LiteLLM.
+
+Why:
+    Keeping prompt contracts in one dedicated module prevents drift between the
+    evaluation instructions, the FastAPI `/evaluate` route, and the 4-key JSON
+    schema expected by the BigQuery storage pipeline.
+"""
+
 from __future__ import annotations
 
 import json
 from typing import Any
 
+# Static system prompt (contains zero template variables so literal JSON schema
+# braces are preserved verbatim and cannot be altered by caller-supplied data).
 SYSTEM_PROMPT: str = """
 
 You are an expert Educational Assessment Analyst, Child Learning Specialist, and Cognitive-Gameplay Telemetry Evaluator supporting the dyxi_ingest platform.
@@ -576,7 +591,13 @@ Ensure that every inference is traceable to the supplied metrics, game documenta
 
 
 def _serialize_section(value: Any, empty_fallback: str = "Not provided.") -> str:
-    """Convert structured data (dict/list/str/None) into a clean string for prompt injection."""
+    """Convert structured data (dict/list/str/None) into a clean string for prompt injection.
+
+    Why:
+        Callers may pass either pre-formatted prose or structured JSON dictionaries/lists
+        for any prompt section. Normalizing empty/None values to explicit fallback text
+        prevents the LLM from hallucinating missing sections as zero scores.
+    """
     if value is None:
         return empty_fallback
     if isinstance(value, str):
@@ -594,10 +615,12 @@ def format_evaluation_variables(
     previous_evaluation: Any = None,
     external_evaluation_parameters: Any = None,
 ) -> dict[str, str]:
-    """Prepare the custom variable mapping expected by USER_PROMPT_TEMPLATE.
+    """Prepare the exact 6-key variable mapping expected by `USER_PROMPT_TEMPLATE`.
 
-    Accepts plain strings, dictionaries, lists, or None for each section and
-    normalizes them into clean text/JSON blocks suitable for `call_llm` / `acall_llm`.
+    Why:
+        Guarantees every placeholder in `USER_PROMPT_TEMPLATE` receives a clean string
+        value and supplies explicit baseline messaging when `previous_evaluation` or
+        `external_evaluation_parameters` are absent.
     """
     return {
         "child_info": _serialize_section(child_info),

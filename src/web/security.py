@@ -1,3 +1,16 @@
+"""Security controls and output validation helpers for the FastAPI web layer.
+
+What:
+    Provides constant-time `X-API-Key` authentication, per-client/user sliding-window
+    rate limiting, JSON payload size and nesting-depth enforcement, untrusted-payload
+    XML boundary fencing, and strict LLM JSON response validation.
+
+Why:
+    Protects paid LLM/GCS/BigQuery operations against unauthorized access (Denial of
+    Wallet), JSON/memory DoS payloads, prompt-injection attacks from client data, and
+    malformed model responses before writing to BigQuery.
+"""
+
 from __future__ import annotations
 
 import hmac
@@ -31,6 +44,12 @@ class SlidingWindowRateLimiter:
         self._lock = threading.Lock()
 
     def check(self, key: str, *, max_requests: int, window_seconds: int) -> None:
+        """Record a hit for `key` and raise HTTP 429 if the sliding-window cap is exceeded.
+
+        Why:
+            Uses `time.monotonic()` (immune to wall-clock jumps) and a `threading.Lock`
+            so concurrent requests cannot race past the configured rate cap.
+        """
         now = time.monotonic()
         cutoff = now - window_seconds
         with self._lock:
@@ -57,7 +76,13 @@ rate_limiter = SlidingWindowRateLimiter()
 async def verify_api_key(
     api_key_header: str | None = Security(_API_KEY_HEADER),
 ) -> None:
-    """Authenticate requests with constant-time API key comparison (fail-closed)."""
+    """Authenticate requests with constant-time API key comparison (fail-closed).
+
+    Why:
+        - Failing closed with HTTP 503 when `require_api_key=True` and `API_KEY` is
+          unset prevents accidentally deploying an unauthenticated endpoint.
+        - `hmac.compare_digest` eliminates timing side-channel leaks when comparing keys.
+    """
     if not settings.require_api_key:
         return
 
@@ -76,12 +101,14 @@ async def verify_api_key(
 
 
 def get_client_ip(request: Request) -> str:
+    """Return the direct peer IP address from the ASGI connection for rate-limit keying."""
     if request.client and request.client.host:
         return request.client.host
     return "unknown"
 
 
 def _measure_nesting_depth(value: Any, current_depth: int = 1) -> int:
+    """Compute maximum nesting depth of dicts/lists to defend against deeply nested JSON DoS."""
     if isinstance(value, dict):
         if not value:
             return current_depth
@@ -147,8 +174,22 @@ def wrap_untrusted_payload(data: Any) -> str:
     )
 
 
+_TOP_LEVEL_ALIASES: dict[str, tuple[str, ...]] = {
+    "user_challenge": ("user_challenges", "challenges"),
+    "evaluation": ("evaluations",),
+    "resolution": ("resolutions", "recommendations"),
+    "reason": ("reasons", "reasoning"),
+}
+
+
 def parse_and_validate_llm_json(raw_output: str) -> dict[str, Any]:
-    """Parse LLM response as JSON and verify the 4 required top-level evaluation keys."""
+    """Parse LLM response as JSON, normalize minor top-level key aliases, and verify required keys.
+
+    Why:
+        Models occasionally wrap JSON inside markdown code fences or pluralize top-level
+        keys (e.g., `user_challenges`, `resolutions`). Normalizing these before enforcing
+        the 4 required keys keeps the API resilient without accepting malformed output.
+    """
     cleaned = raw_output.strip()
     fence_match = _CODE_FENCE_RE.match(cleaned)
     if fence_match:
@@ -162,8 +203,16 @@ def parse_and_validate_llm_json(raw_output: str) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise ValueError("LLM response JSON must be an object.")
 
-    missing = REQUIRED_EVALUATION_KEYS - set(parsed.keys())
+    normalized: dict[str, Any] = dict(parsed)
+    for canonical, aliases in _TOP_LEVEL_ALIASES.items():
+        if canonical not in normalized:
+            for alias in aliases:
+                if alias in normalized:
+                    normalized[canonical] = normalized.pop(alias)
+                    break
+
+    missing = REQUIRED_EVALUATION_KEYS - set(normalized.keys())
     if missing:
         raise ValueError(f"LLM response JSON is missing required keys: {sorted(missing)}")
 
-    return parsed
+    return normalized

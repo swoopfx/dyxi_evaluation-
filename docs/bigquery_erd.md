@@ -9,6 +9,7 @@ erDiagram
         STRING user_id
         STRING game_id
         TIMESTAMP created_at
+        BOOL is_deprecated
         STRING overall_assessment
         STRING age_consideration
         STRING learning_progress_status
