@@ -86,16 +86,6 @@ _DOCS_PATH_PREFIXES = ("/docs", "/redoc", "/openapi.json", "/static")
 _SAFE_USER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 _SAFE_GAME_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
-# Reserved top-level keys inside `game_payload` that map directly to named prompt sections.
-_KNOWN_PAYLOAD_SECTIONS = frozenset(
-    {
-        "child_info",
-        "child_gameplay_metric",
-        "previous_evaluation",
-        "external_evaluation_parameters",
-    }
-)
-
 
 def _validate_identifier(value: str, pattern: re.Pattern[str], error_message: str) -> str:
     """Validate an identifier against an allowlist regex, rejecting traversal or bad chars."""
@@ -279,13 +269,13 @@ def _extract_prompt_sections(
     game_info_context: str,
     game_metric_context: str,
 ) -> dict[str, str]:
-    """Map `user_id`, `game_payload`, and GCS context into sanitized `USER_PROMPT_TEMPLATE` variables.
+    """Map `user_id`, `game_payload`, and merged GCS folder docs into `USER_PROMPT_TEMPLATE` variables.
 
     Why:
-        Supports both structured `game_payload` objects (containing explicit keys like
-        `child_info` and `child_gameplay_metric`) and flat gameplay telemetry dicts,
-        while wrapping every untrusted client section in `<untrusted_gameplay_payload>`
-        fences to mitigate prompt injection.
+        - `game_info` receives the merged Markdown document from `<game_name>/information/**`.
+        - `game_metric_evaluation` receives the merged Markdown document from `<game_name>/evaluation/**`.
+        - `child_gameplay_metric` receives the full HTTP `game_payload` directly (wrapped in
+          `<untrusted_gameplay_payload>` boundaries to defend against prompt injection).
     """
     raw_child_info = game_payload.get("child_info")
     if isinstance(raw_child_info, dict):
@@ -295,12 +285,6 @@ def _extract_prompt_sections(
     else:
         child_info_obj = {"user_id": user_id}
 
-    if "child_gameplay_metric" in game_payload:
-        gameplay_metric_obj = game_payload["child_gameplay_metric"]
-    else:
-        remaining = {k: v for k, v in game_payload.items() if k not in _KNOWN_PAYLOAD_SECTIONS}
-        gameplay_metric_obj = remaining if remaining else game_payload
-
     previous_eval_obj = game_payload.get("previous_evaluation")
     external_params_obj = game_payload.get("external_evaluation_parameters")
 
@@ -308,7 +292,7 @@ def _extract_prompt_sections(
         child_info=wrap_untrusted_payload(child_info_obj),
         game_info=game_info_context,
         game_metric_evaluation=game_metric_context,
-        child_gameplay_metric=wrap_untrusted_payload(gameplay_metric_obj),
+        child_gameplay_metric=wrap_untrusted_payload(game_payload),
         previous_evaluation=(
             wrap_untrusted_payload(previous_eval_obj) if previous_eval_obj is not None else None
         ),

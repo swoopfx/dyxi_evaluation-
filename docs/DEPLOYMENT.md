@@ -1,6 +1,7 @@
 # dyxi_ingest — Production Deployment Guide (Google Cloud Run)
 
-This is the complete, architecture-aligned deployment runbook for **`dyxi_ingest`** on **Google Cloud Platform (GCP)** using:
+This is the complete, architecture-aligned deployment runbook for `**dyxi_ingest**` on **Google Cloud Platform (GCP)** using:
+
 - **Cloud Build** ([cloudbuild.yaml](../cloudbuild.yaml)) + **PowerShell Deploy Wrapper** ([scripts/deploy_cloud_run.ps1](../scripts/deploy_cloud_run.ps1))
 - **Artifact Registry** (immutable container images built from [Dockerfile](../Dockerfile))
 - **Cloud Run Built-in Service Account Identity (ADC)** (`google.auth.default()`) for **zero-key-file** authentication to BigQuery and GCS
@@ -11,6 +12,7 @@ This is the complete, architecture-aligned deployment runbook for **`dyxi_ingest
 ---
 
 ## Table of Contents
+
 1. [End-to-End Architecture](#1-end-to-end-architecture)
 2. [Pre-Deployment Checklist](#2-pre-deployment-checklist)
 3. [GCP Project & API Enablement](#3-gcp-project--api-enablement)
@@ -62,6 +64,7 @@ flowchart TB
 ```
 
 ### Architectural Guarantees
+
 1. **Zero Credential Files for BigQuery**: [src/dyxi_ingest/bigquery_store.py](../src/dyxi_ingest/bigquery_store.py) calls `google.auth.default(scopes=("https://www.googleapis.com/auth/bigquery",))` exclusively. On Cloud Run, short-lived OAuth2 tokens are minted automatically from the metadata server for `dyxi-ingest-sa`. If `GOOGLE_APPLICATION_CREDENTIALS` is accidentally set inside Cloud Run, `prod_bootstrap.py` logs a `WARNING`.
 2. **One-Time Deployment Bootstrap**: [scripts/prod_bootstrap.py](../scripts/prod_bootstrap.py) runs **once** via Cloud Run Job `dyxi-ingest-bootstrap` (`--tasks 1 --max-retries 0 --wait`). [Dockerfile](../Dockerfile) launches Uvicorn directly (`exec uvicorn web.main:app ...`) so horizontal scale-outs and cold starts never repeat BigQuery DDL checks.
 3. **Single Canonical Data Parser**: `_canonicalize_evaluation_document()` handles both write normalization across all 11 BigQuery tables and joined read reassembly (`GET /read/{user_id}` and `GET /read/{user_id}/{game_id}`), ensuring strict conformance to `{user_challenge, evaluation, resolution, reason}` while handling LLM list/shape variations.
@@ -73,6 +76,7 @@ flowchart TB
 ## 2. Pre-Deployment Checklist
 
 Before running your first deployment, verify:
+
 - [ ] `gcloud` CLI is installed and authenticated (`gcloud auth login`)
 - [ ] Target GCP project exists (e.g., `dyxi-502320`) with billing enabled
 - [ ] Required GCP APIs are enabled (Section 3)
@@ -121,6 +125,7 @@ gcloud services enable \
 ## 4. Service Accounts & Least-Privilege IAM (ADC — Zero Key Files)
 
 ### 4.1 Create the Runtime Service Account (`dyxi-ingest-sa`)
+
 Both the one-time bootstrap Cloud Run Job and the autoscaling Cloud Run Service attach this identity—no JSON key files are ever created or mounted:
 
 ```bash
@@ -145,6 +150,7 @@ done
 ```
 
 ### 4.2 Grant Cloud Build Deployment Permissions
+
 Cloud Build builds the image, pushes to Artifact Registry, runs the one-time Cloud Run Job, and deploys the Cloud Run Service:
 
 ```bash
@@ -169,6 +175,7 @@ gcloud iam service-accounts add-iam-policy-binding "${RUNTIME_SA}" \
 ## 5. Artifact Registry & GCS Bucket Setup
 
 ### 5.1 Artifact Registry Repository
+
 ```bash
 gcloud artifacts repositories create "${AR_REPO}" \
   --repository-format=docker \
@@ -177,6 +184,7 @@ gcloud artifacts repositories create "${AR_REPO}" \
 ```
 
 ### 5.2 Google Cloud Storage Bucket & Folder Layout
+
 ```bash
 gcloud storage buckets create "gs://${GCS_BUCKET_NAME}" \
   --location="${REGION}" \
@@ -188,22 +196,28 @@ gcloud storage buckets add-iam-policy-binding "gs://${GCS_BUCKET_NAME}" \
   --role="roles/storage.objectViewer"
 ```
 
-Organize game documentation into folders matching each `game_name`:
+Organize game documentation into folders matching each `game_name`, with dedicated `information/` and `evaluation/` subfolders:
+
 ```text
 gs://<GCS_BUCKET_NAME>/
-├── phoneme_dash/                         # matches game_name="phoneme_dash"
-│   ├── game_purpose.md                   # -> Section 2 (game_info)
-│   ├── research/
-│   │   └── foundation.pdf                # -> Section 2 (game_info)
-│   └── rubrics/
-│       └── metric_evaluation.docx        # -> Section 3 (game_metric_evaluation)
+├── phoneme_dash/                              # matches game_name="phoneme_dash"
+│   ├── information/                           # all files recursively merged -> game_info
+│   │   ├── game_purpose.md
+│   │   └── research/
+│   │       └── foundation.pdf
+│   └── evaluation/                            # all files recursively merged -> game_metric_evaluation
+│       ├── metric_evaluation.docx
+│       └── brackets/
+│           └── age_tables.xlsx
 └── pattern_quest/
-    ├── overview.txt
-    └── scoring_rubric.md
+    ├── information/
+    │   └── overview.txt
+    └── evaluation/
+        └── scoring_rubric.md
 ```
 
 - **Supported Formats**: `.pdf`, `.docx`, `.pptx`, `.xlsx`, `.html`, `.csv`, `.asciidoc` (converted whole-document without chunking via **Docling** with `TableFormerMode.ACCURATE` + `do_formula_enrichment=True` to unbroken Markdown), native `.md` (preserved verbatim), `.tsv` (Markdown pipe table), `.json`/`.yaml`/`.xml` (fenced Markdown), and plain text.
-- **Auto-Routing**: Paths containing `metric`, `metrics`, `rubric`, `evaluation`, `scoring`, `bracket`, `benchmark`, or `formula` route to `game_metric_evaluation`; remaining files route to `game_info`.
+- **Folder Merging**: All documents extracted recursively inside `<game_name>/information/` are merged into one Markdown document and fed to `game_info`; all documents extracted recursively inside `<game_name>/evaluation/` are merged into one Markdown document and fed to `game_metric_evaluation`.
 - **Blocked Automatically**: Dotfiles (`.env`, `.git*`), secret keys (`.pem`, `.key`), images/audio/archives, files > 10 MiB, and `.docx` zip bombs > 25 MiB uncompressed.
 
 ---
@@ -230,12 +244,14 @@ done
 ```
 
 ### Runtime Configuration Resolution (`.env` → Cloud Run Env Vars + Secret Manager)
+
 [config.py](../config.py) checks whether the root `.env` file exists before loading settings:
+
 1. **Local Development (`.env` exists)**: Loads settings from `.env` (and OS environment variables); Google Cloud Secret Manager is not called.
 2. **Cloud Run / Production (`.env` absent, excluded by `.dockerignore`)**:
-   - Loads non-secret settings (and any env-mounted secrets) from **Cloud Run environment variables**.
-   - Automatically fetches any unset credentials (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `API_KEY`) directly from **Google Cloud Secret Manager** using Cloud Run's attached Service Account identity (`ADC` / `roles/secretmanager.secretAccessor`).
-   - Default Secret Manager IDs match the table below and can be overridden via environment variables (supports `secret-id`, `secret-id:version`, or full `projects/.../secrets/.../versions/...` paths):
+  - Loads non-secret settings (and any env-mounted secrets) from **Cloud Run environment variables**.
+  - Automatically fetches any unset credentials (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `API_KEY`) directly from **Google Cloud Secret Manager** using Cloud Run's attached Service Account identity (`ADC` / `roles/secretmanager.secretAccessor`).
+  - Default Secret Manager IDs match the table below and can be overridden via environment variables (supports `secret-id`, `secret-id:version`, or full `projects/.../secrets/.../versions/...` paths):
 
 | Config Field | Cloud Run Env Var | Override Env Var | Default Secret Manager ID |
 | --- | --- | --- | --- |
@@ -251,6 +267,7 @@ Project ID resolution order for Secret Manager: `SECRET_MANAGER_PROJECT_ID` → 
 ## 7. BigQuery Schema & One-Time Bootstrap Flow
 
 During every deployment, Cloud Build executes `dyxi-ingest-bootstrap` (`scripts/prod_bootstrap.py`) **once**:
+
 1. **Authenticates via ADC**: Calls `google.auth.default(scopes=("https://www.googleapis.com/auth/bigquery",))` using `dyxi-ingest-sa`.
 2. **Checks BigQuery Dataset & All 11 Tables**: Calls `inspect_bigquery_schema()` to verify `BQ_DATASET_ID`, all 11 tables, and `evaluations.is_deprecated`.
 3. **Auto-Provisions If Missing**: If the dataset, any table, or `is_deprecated` is missing, runs [sql/bigquery_create_tables.sql](../sql/bigquery_create_tables.sql) in parent-before-child order and re-verifies readiness.
@@ -263,6 +280,7 @@ Schema references: [docs/bigquery_erd.md](bigquery_erd.md) | [bigquery_erd.png](
 ## 8. Deploying with the Deployment Script & Cloud Build
 
 ### Option A: Turnkey Windows PowerShell Script (`scripts/deploy_cloud_run.ps1`)
+
 Reads `BQ_PROJECT_ID`, `BQ_DATASET_ID`, `BQ_LOCATION`, and `GCS_BUCKET_NAME` from `.env` (all overridable via CLI flags), submits `cloudbuild.yaml`, waits for the one-time bootstrap Job and Service rollout, and prints the live URL:
 
 ```powershell
@@ -284,13 +302,16 @@ Reads `BQ_PROJECT_ID`, `BQ_DATASET_ID`, `BQ_LOCATION`, and `GCS_BUCKET_NAME` fro
 ```
 
 ### Option B: Direct `gcloud builds submit` (Linux / macOS / Cloud Shell)
+
 ```bash
 gcloud builds submit \
   --config cloudbuild.yaml \
+  --polling-interval=10 \
   --substitutions="_REGION=${REGION},_AR_REPO=${AR_REPO},_SERVICE_NAME=${SERVICE_NAME},_BOOTSTRAP_JOB_NAME=${BOOTSTRAP_JOB_NAME},_GCS_BUCKET_NAME=${GCS_BUCKET_NAME},_BQ_DATASET_ID=${BQ_DATASET_ID},_BQ_LOCATION=${BQ_LOCATION},_MIN_INSTANCES=0,_MAX_INSTANCES=10"
 ```
 
 ### Option C: Continuous Deployment on Git Push
+
 ```bash
 gcloud builds triggers create github \
   --name="deploy-dyxi-ingest-main" \
@@ -302,6 +323,7 @@ gcloud builds triggers create github \
 ```
 
 ### Cloud Build Pipeline Stage Summary
+
 | Step | Purpose | Runs On |
 | --- | --- | --- |
 | `build-image` | Builds [Dockerfile](../Dockerfile) (`:${BUILD_ID}` and `:latest`) | Cloud Build |
@@ -318,7 +340,7 @@ gcloud builds triggers create github \
 export IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE_NAME}:$(date +%Y%m%d-%H%M%S)"
 
 # 1. Build & push image
-gcloud builds submit --tag "${IMAGE}" .
+gcloud builds submit --polling-interval=10 --tag "${IMAGE}" .
 
 # 2. Deploy & run one-time bootstrap Job (ADC identity, zero key files)
 gcloud run jobs deploy "${BOOTSTRAP_JOB_NAME}" \
@@ -392,6 +414,7 @@ uv run fastapi dev src/web/main.py
 | IAM Auth | `--no-allow-unauthenticated` | Requires Cloud Run IAM `roles/run.invoker` + application `X-API-Key` |
 
 ### Granting Calling Services IAM Invoker Permission
+
 ```bash
 gcloud run services add-iam-policy-binding "${SERVICE_NAME}" \
   --region "${REGION}" \
@@ -400,7 +423,9 @@ gcloud run services add-iam-policy-binding "${SERVICE_NAME}" \
 ```
 
 ### Setting Production CORS Origins
+
 Use Cloud Run's custom delimiter `^@^` so commas inside JSON arrays do not split env vars:
+
 ```bash
 gcloud run services update "${SERVICE_NAME}" \
   --region "${REGION}" \
@@ -414,15 +439,18 @@ gcloud run services update "${SERVICE_NAME}" \
 ## 12. Post-Deployment Verification Runbook
 
 ### 12.1 Check Bootstrap Job Logs (ADC Mode & Schema Readiness)
+
 ```bash
 gcloud logging read \
   "resource.type=cloud_run_job AND resource.labels.job_name=${BOOTSTRAP_JOB_NAME}" \
   --limit=20 \
   --format="table(timestamp,severity,jsonPayload.auth_mode,jsonPayload.message)"
 ```
+
 Confirm `auth_mode=application_default_credentials` and `"Production bootstrap checks passed; service is ready for Cloud Run traffic."`
 
 ### 12.2 Smoke-Test All Live Endpoints
+
 ```bash
 SERVICE_URL="$(gcloud run services describe "${SERVICE_NAME}" --region "${REGION}" --format='value(status.url)')"
 ID_TOKEN="$(gcloud auth print-identity-token)"
@@ -467,6 +495,7 @@ curl -fsS -X PATCH \
 ```
 
 ### 12.3 Verify BigQuery Tables
+
 ```bash
 bq ls "${PROJECT_ID}:${BQ_DATASET_ID}"
 bq show --schema --format=prettyjson "${PROJECT_ID}:${BQ_DATASET_ID}.evaluations"
@@ -477,14 +506,17 @@ bq show --schema --format=prettyjson "${PROJECT_ID}:${BQ_DATASET_ID}.evaluations
 ## 13. Observability, Rollbacks & Secret Rotation
 
 ### Inspect Cloud Logging & Cloud Error Reporting
+
 ```bash
 gcloud logging read \
   "resource.type=cloud_run_revision AND resource.labels.service_name=${SERVICE_NAME} AND severity>=WARNING" \
   --limit=50
 ```
+
 Fatal failures in `prod_bootstrap.py` automatically surface in **GCP Console → Error Reporting** under service `dyxi-ingest` tagged with the exact Cloud Run revision.
 
 ### Instant Zero-Downtime Rollback
+
 ```bash
 gcloud run revisions list --service "${SERVICE_NAME}" --region "${REGION}"
 
@@ -494,6 +526,7 @@ gcloud run services update-traffic "${SERVICE_NAME}" \
 ```
 
 ### Rotating Secrets
+
 ```bash
 printf '%s' "NEW_SECRET_VALUE" | gcloud secrets versions add gemini-api-key --data-file=-
 gcloud run services update "${SERVICE_NAME}" --region "${REGION}" --update-labels="secret-rotated=$(date +%s)"
@@ -515,3 +548,5 @@ gcloud run services update "${SERVICE_NAME}" --region "${REGION}" --update-label
 | `HTTP 502` on `PATCH /deprecate/{user_id}` right after `POST /evaluate` | BigQuery streaming buffer restriction (~30 min after `insert_rows_json`) | Retry once rows flush from BigQuery's streaming buffer |
 | `HTTP 429 Rate limit exceeded.` | Exceeded `RATE_LIMIT_REQUESTS` in `RATE_LIMIT_WINDOW_SECONDS` | Respect `Retry-After` or increase limits |
 | `HTTP 502 Evaluation model service is currently unavailable.` | Primary (`gemini-3.5-flash-lite`) and both fallbacks (`gpt-6-luna`, `deepseek-v4-flash`) failed or timed out | Inspect Cloud Logging for provider quota/auth errors and ensure `LLM_TIMEOUT` < Cloud Run `--timeout` |
+
+&nbsp;

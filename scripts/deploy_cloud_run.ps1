@@ -33,6 +33,7 @@ param(
     [string]$BqLocation = "",
     [int]$MinInstances = 0,
     [int]$MaxInstances = 10,
+    [int]$PollingInterval = 10,
     [switch]$DryRun
 )
 
@@ -94,12 +95,14 @@ Write-Host "  GCS Bucket       : $GcsBucketName (prefix: '$GcsBasePrefix')"
 Write-Host "  BigQuery Target  : $ProjectId.$BqDatasetId ($BqLocation)"
 Write-Host "  Bootstrap Job    : $BootstrapJobName (runs ONCE per deploy)"
 Write-Host "  Cloud Run Service: $ServiceName (min=$MinInstances, max=$MaxInstances)"
+Write-Host "  Polling Interval : ${PollingInterval}s (avoids Cloud Build 60 req/min quota)"
 Write-Host ""
 
 $GcloudArgs = @(
     "builds", "submit",
     "--project", $ProjectId,
     "--config", (Join-Path $RepoRoot "cloudbuild.yaml"),
+    "--polling-interval=$PollingInterval",
     "--substitutions", $Substitutions,
     $RepoRoot
 )
@@ -114,11 +117,16 @@ if (-not (Get-Command gcloud -ErrorAction SilentlyContinue)) {
     throw "gcloud CLI is not installed or not on PATH. Install Google Cloud SDK first."
 }
 
+$ErrorActionPreference = "Continue"
 & gcloud @GcloudArgs
-if ($LASTEXITCODE -ne 0) {
-    throw "Cloud Build deployment failed with exit code $LASTEXITCODE."
+$BuildExitCode = $LASTEXITCODE
+$ErrorActionPreference = "Stop"
+if ($BuildExitCode -ne 0) {
+    throw "Cloud Build deployment failed with exit code $BuildExitCode."
 }
 
+$ErrorActionPreference = "Continue"
 $ServiceUrl = (& gcloud run services describe $ServiceName --project $ProjectId --region $Region --format "value(status.url)")
+$ErrorActionPreference = "Stop"
 Write-Host ""
 Write-Host "Deployment succeeded! Live Cloud Run URL: $ServiceUrl" -ForegroundColor Green

@@ -214,13 +214,13 @@ uv run python scripts/prod_bootstrap.py
    - `roles/secretmanager.secretAccessor` (read LLM and API secrets)
 2. **Deploy via [cloudbuild.yaml](cloudbuild.yaml)** (builds image -> executes `dyxi-ingest-bootstrap` Cloud Run Job **once** with `--tasks 1 --max-retries 0 --wait` -> deploys `dyxi-ingest` Cloud Run Service running Uvicorn only if bootstrap succeeds):
    ```bash
-   gcloud builds submit --config cloudbuild.yaml \
+   gcloud builds submit --config cloudbuild.yaml --polling-interval=10 \
      --substitutions=_REGION=europe-west1,_GCS_BUCKET_NAME=your-bucket,_BQ_DATASET_ID=dyxi_evaluations,_BQ_LOCATION=EU
    ```
 3. **Or run the two-step manual deploy** (Bootstrap Job once, then Service):
    ```bash
    IMAGE="europe-west1-docker.pkg.dev/YOUR_PROJECT_ID/dyxi-ingest/dyxi-ingest:v1"
-   gcloud builds submit --tag "$IMAGE" .
+   gcloud builds submit --polling-interval=10 --tag "$IMAGE" .
 
    # Step A: Execute prod_bootstrap.py ONCE as a Cloud Run Job
    gcloud run jobs deploy dyxi-ingest-bootstrap \
