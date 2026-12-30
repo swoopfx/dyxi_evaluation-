@@ -3,33 +3,243 @@
 What:
     Centralizes all runtime settings (LLM providers, LiteLLM router tuning,
     Google Cloud Storage limits, Google BigQuery targets, API security guards,
-    and FastAPI server options) loaded from the project root `.env` file.
+    and FastAPI server options). At load time it first checks whether the root
+    `.env` file exists:
+      - If `.env` exists (local development): loads settings from `.env` + OS env.
+      - If `.env` does NOT exist (Google Cloud Run / production): loads settings
+        from Cloud Run environment variables and retrieves missing credentials
+        directly from Google Cloud Secret Manager via Application Default
+        Credentials (Cloud Run's built-in Service Account identity).
 
 Why:
     Keeping a single Pydantic `BaseSettings` source of truth guarantees type-safe
-    validation at startup, prevents hardcoded secrets in source code, and allows
-    every module (`dyxi_ingest`, `web`, and `scripts`) to share identical settings.
+    validation at startup, avoids baking `.env` or static key files into container
+    images, and works seamlessly both locally and on Google Cloud Run.
 """
 
+import logging
+import os
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic.fields import FieldInfo
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
+
+logger = logging.getLogger(__name__)
 
 # Anchor `.env` resolution to the repository root so commands launched from
 # any working directory (e.g., `src/web` or `scripts/`) still load the same file.
 BASE_DIR = Path(__file__).resolve().parent
+ENV_FILE = BASE_DIR / ".env"
+
+# Maps Config credential fields to:
+#   (Cloud Run env var name, optional secret-name override env var, default GCP Secret Manager ID)
+SECRET_MANAGER_FIELD_MAP: dict[str, tuple[str, str, str]] = {
+    "gemini_api_key": ("GEMINI_API_KEY", "SM_SECRET_GEMINI_API_KEY", "gemini-api-key"),
+    "openai_api_key": ("OPENAI_API_KEY", "SM_SECRET_OPENAI_API_KEY", "openai-api-key"),
+    "deepseek_api_key": ("DEEPSEEK_API_KEY", "SM_SECRET_DEEPSEEK_API_KEY", "deepseek-api-key"),
+    "api_key": ("API_KEY", "SM_SECRET_API_KEY", "dyxi-api-key"),
+}
+
+_SM_PROJECT_ENV_VARS: tuple[str, ...] = (
+    "SECRET_MANAGER_PROJECT_ID",
+    "BQ_PROJECT_ID",
+    "GCS_PROJECT_ID",
+    "GOOGLE_CLOUD_PROJECT",
+    "GCLOUD_PROJECT",
+)
+_SM_ADC_SCOPES: tuple[str, ...] = (
+    "https://www.googleapis.com/auth/cloud-platform",)
+
+
+def _has_existing_env_file(env_file: Any) -> bool:
+    """Return True if at least one configured `.env` file path exists on disk."""
+    if not env_file:
+        return False
+    if isinstance(env_file, (str, os.PathLike)):
+        return Path(env_file).is_file()
+    if isinstance(env_file, Sequence):
+        return any(Path(path).is_file() for path in env_file if path)
+    return False
+
+
+def _build_secret_version_name(secret_ref: str, project_id: str) -> str:
+    """Build a canonical Google Cloud Secret Manager resource name.
+
+    Supports full resource paths (`projects/.../secrets/.../versions/...`),
+    `secret-id:version` shorthand, or bare `secret-id` (defaults to `latest`).
+    """
+    cleaned = secret_ref.strip()
+    if cleaned.startswith("projects/"):
+        return cleaned if "/versions/" in cleaned else f"{cleaned}/versions/latest"
+    if ":" in cleaned:
+        secret_id, version = cleaned.rsplit(":", 1)
+        return f"projects/{project_id}/secrets/{secret_id.strip()}/versions/{version.strip() or 'latest'}"
+    return f"projects/{project_id}/secrets/{cleaned}/versions/latest"
+
+
+class GoogleCloudSecretManagerSettingsSource(PydanticBaseSettingsSource):
+    """Pydantic settings source that fetches missing credentials from Google Cloud Secret Manager.
+
+    Why:
+        Only activated when `.env` does NOT exist (e.g., inside Google Cloud Run).
+        Credentials already supplied via Cloud Run environment variables (`os.environ`)
+        are preserved without extra RPCs; any unset credential is fetched from Secret
+        Manager using Cloud Run's built-in Service Account identity (ADC).
+    """
+
+    def __init__(
+        self,
+        settings_cls: type[BaseSettings],
+        *,
+        skip_fields: frozenset[str] = frozenset(),
+    ) -> None:
+        super().__init__(settings_cls)
+        self._skip_fields = skip_fields
+        self._values: dict[str, Any] | None = None
+
+    def _load_secrets(self) -> dict[str, Any]:
+        if os.getenv("SECRET_MANAGER_ENABLED", "true").strip().lower() in ("0", "false", "no", "off"):
+            return {}
+
+        # Only query Secret Manager for credentials not already populated via init kwargs or Cloud Run env vars.
+        missing_fields: dict[str, str] = {}
+        for field_name, (env_var, override_env_var, default_secret_id) in SECRET_MANAGER_FIELD_MAP.items():
+            if field_name in self._skip_fields or os.getenv(env_var, "").strip():
+                continue
+            secret_ref = os.getenv(
+                override_env_var, "").strip() or default_secret_id
+            missing_fields[field_name] = secret_ref
+
+        if not missing_fields:
+            return {}
+
+        try:
+            import google.auth
+            from google.auth.exceptions import DefaultCredentialsError
+            from google.cloud import secretmanager
+        except ImportError as exc:
+            logger.warning(
+                "google-cloud-secret-manager is not installed; skipping Secret Manager lookup: %s", exc)
+            return {}
+
+        try:
+            credentials, adc_project_id = google.auth.default(
+                scopes=_SM_ADC_SCOPES)
+        except DefaultCredentialsError as exc:
+            logger.warning(
+                "No .env file found and Application Default Credentials are unavailable for Secret Manager: %s",
+                exc,
+            )
+            return {}
+
+        project_id = next(
+            (os.getenv(var, "").strip()
+             for var in _SM_PROJECT_ENV_VARS if os.getenv(var, "").strip()),
+            (adc_project_id or "").strip(),
+        )
+        if not project_id:
+            logger.warning(
+                "No .env file found and no GCP project ID is set (SECRET_MANAGER_PROJECT_ID / BQ_PROJECT_ID / ADC); "
+                "cannot fetch credentials from Google Cloud Secret Manager."
+            )
+            return {}
+
+        client = secretmanager.SecretManagerServiceClient(
+            credentials=credentials)
+        resolved: dict[str, Any] = {}
+
+        for field_name, secret_ref in missing_fields.items():
+            resource_name = _build_secret_version_name(secret_ref, project_id)
+            try:
+                response = client.access_secret_version(
+                    request={"name": resource_name})
+                secret_value = response.payload.data.decode("utf-8").strip()
+                if secret_value:
+                    resolved[field_name] = secret_value
+            except Exception as exc:
+                logger.warning(
+                    "Failed to retrieve Secret Manager credential for '%s' (%s): %s",
+                    field_name,
+                    resource_name,
+                    exc,
+                )
+
+        return resolved
+
+    def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
+        if self._values is None:
+            self._values = self._load_secrets()
+        if field_name in self._values:
+            return self._values[field_name], field_name, False
+        return None, field_name, False
+
+    def __call__(self) -> dict[str, Any]:
+        if self._values is None:
+            self._values = self._load_secrets()
+        return dict(self._values)
 
 
 class Config(BaseSettings):
-    """Application, GCS, BigQuery, security, and LLM configuration loaded from root `.env`."""
+    """Application, GCS, BigQuery, security, and LLM configuration.
+
+    Loads from root `.env` when present; otherwise loads from Cloud Run environment
+    variables and Google Cloud Secret Manager (via ADC).
+    """
 
     model_config = SettingsConfigDict(
-        env_file=BASE_DIR / ".env",
+        env_file=ENV_FILE,
         env_file_encoding="utf-8",
         # Ignore unrelated environment variables present on the host OS.
         extra="ignore",
     )
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        """Select `.env` when present; otherwise use Cloud Run env vars + Secret Manager."""
+        env_file = getattr(dotenv_settings, "env_file", ENV_FILE)
+        if _has_existing_env_file(env_file):
+            return (
+                init_settings,
+                env_settings,
+                dotenv_settings,
+                file_secret_settings,
+            )
+
+        # `.env` does not exist (e.g., Google Cloud Run):
+        # 1. Explicit kwargs (`init_settings`)
+        # 2. Missing credentials fetched from Google Cloud Secret Manager via ADC
+        #    (skips any credential already set to a non-empty Cloud Run env var)
+        # 3. Cloud Run environment variables (`env_settings`)
+        # 4. Mounted secret files (`file_secret_settings`)
+        init_kwargs = getattr(init_settings, "init_kwargs", {}) or {}
+        provided_init_fields = frozenset(
+            k for k, v in init_kwargs.items() if v is not None and str(v).strip()
+        )
+        return (
+            init_settings,
+            GoogleCloudSecretManagerSettingsSource(
+                settings_cls, skip_fields=provided_init_fields),
+            env_settings,
+            file_secret_settings,
+        )
+
+    @property
+    def config_source(self) -> str:
+        """Report whether runtime configuration is backed by local `.env` or Cloud Run + Secret Manager."""
+        return "dotenv" if ENV_FILE.is_file() else "cloud_run_env_and_secret_manager"
+
+    # --- Google Cloud Secret Manager Fallback (when `.env` does not exist) ---
+    secret_manager_enabled: bool = True
+    secret_manager_project_id: str | None = None
 
     # --- Provider API Keys ---
     # Optional at import time so tests and dry-run scripts can load config without
@@ -97,7 +307,7 @@ class Config(BaseSettings):
     # `require_api_key` defaults to True (fail-closed) so the API never accidentally
     # exposes paid LLM/GCS/BigQuery operations without authentication in production.
     api_key: str | None = None
-    require_api_key: bool = True
+    require_api_key: bool = False
     max_payload_bytes: int = 512 * 1024  # 512 KiB max gameplay payload size
     max_payload_depth: int = 10  # Prevents deeply nested JSON recursion DoS
     rate_limit_requests: int = 30

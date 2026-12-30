@@ -32,6 +32,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import google.auth
+from google.auth.exceptions import DefaultCredentialsError
 from google.cloud import storage
 from pypdf import PdfReader
 
@@ -624,17 +626,31 @@ def _check_byte_budget(
     return None, False
 
 
+_GCS_ADC_SCOPES: tuple[str, ...] = ("https://www.googleapis.com/auth/devstorage.read_only",)
+
+
 def _create_gcs_client(cfg: Config) -> storage.Client:
-    """Instantiate a GCS client using explicit credentials path (if set) or GCP ADC."""
+    """Instantiate a GCS client using Cloud Run ADC (default) or an optional local key path."""
+    project_id = (cfg.gcs_project_id or cfg.bq_project_id or "").strip() or None
     if cfg.gcs_credentials_path:
         cred_path = Path(cfg.gcs_credentials_path).expanduser().resolve()
         if not cred_path.is_file():
             raise GCSConfigurationError("Configured GCS credentials file does not exist.")
         return storage.Client.from_service_account_json(
             str(cred_path),
-            project=cfg.gcs_project_id,
+            project=project_id,
         )
-    return storage.Client(project=cfg.gcs_project_id)
+
+    try:
+        credentials, adc_project_id = google.auth.default(scopes=_GCS_ADC_SCOPES)
+    except DefaultCredentialsError as exc:
+        raise GCSConfigurationError(
+            "Application Default Credentials (ADC) are not available for GCS. "
+            "On Cloud Run, attach a Service Account with roles/storage.objectViewer; "
+            "locally, run `gcloud auth application-default login`."
+        ) from exc
+
+    return storage.Client(project=project_id or adc_project_id, credentials=credentials)
 
 
 def read_gcs_folder_recursive(

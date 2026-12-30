@@ -499,23 +499,18 @@ accommodations, learning goals, or relevant background notes).
 
 ================================================================================
 SECTION 2: GAME INFORMATION (`game_info`)
-Details of the game played (e.g., title, cognitive/literacy domain targeted,
-mechanics, difficulty tier, expected session length, and instructional intent).
 The following retrieved document describes the game's purpose, educational objectives, targeted cognitive functions, pedagogical principles, neuroplasticity foundation, and relevant educational and scientific references.
 ================================================================================
 {game_info}
 
 ================================================================================
 SECTION 3: GAME METRIC EVALUATION RUBRIC (`game_metric_evaluation`)
-Definitions, formulas, scoring thresholds, error categories, normative
-benchmarks, and interpretation guidelines for this game's metrics.
-The following retrieved document defines the metrics, collection methodology, formulas, interpretation guidelines, evaluation brackets, age-specific performance expectations, and evaluation statements.
-================================================================================
+The following retrieved document defines the metrics, collection methodology, formulas, interpretation guidelines, evaluation brackets, age-specific performance expectations, and evaluation statements.================================================================================
 {game_metric_evaluation}
 
 ================================================================================
 SECTION 4: CHILD GAMEPLAY METRICS (`child_gameplay_metric`)
-Observed telemetry and performance outcomes captured during the child's current
+The following data contains the actual metrics generated from the child's interaction with the game.
 gameplay session (e.g., accuracy, response times, error types, hints used,
 retries, completion rate, level progression, and behavioral signals).
 ================================================================================
@@ -523,8 +518,7 @@ retries, completion rate, level progression, and behavioral signals).
 
 ================================================================================
 SECTION 5: PREVIOUS EVALUATION (`previous_evaluation`)
-Prior session summaries, historical scores, earlier recommendations, or baseline
-markers for longitudinal progress comparison (may be empty for a first session).
+Where available, use previous gameplay sessions to identify performance changes, consistency, learning progression, and potential retention.
 ================================================================================
 {previous_evaluation}
 
@@ -535,6 +529,8 @@ priority focus areas, weightings, or reporting criteria that must be applied
 to this evaluation.
 ================================================================================
 {external_evaluation_parameters}
+
+
 
 ================================================================================
 EVALUATION INSTRUCTIONS

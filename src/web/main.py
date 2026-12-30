@@ -60,6 +60,12 @@ from dyxi_ingest.prompts import (
     format_evaluation_variables,
 )
 from web.config import settings
+from web.logging_config import (
+    bind_cloud_trace_context,
+    configure_logging,
+    is_cloud_run,
+    reset_cloud_trace_context,
+)
 from web.routers import health_router
 from web.security import (
     get_client_ip,
@@ -364,10 +370,20 @@ async def _fetch_evaluations(
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    logger.info(
+        "Starting %s v%s (environment=%s, config_source=%s, bq_enabled=%s)",
+        settings.app_name,
+        settings.app_version,
+        "cloud_run" if is_cloud_run() else "local",
+        settings.config_source,
+        settings.bq_enabled,
+    )
     yield
+    logger.info("Shutting down %s cleanly.", settings.app_name)
 
 
 def create_app() -> FastAPI:
+    configure_logging(debug=settings.debug)
     application = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
@@ -402,30 +418,37 @@ def create_app() -> FastAPI:
             - `Cache-Control: no-store` on evaluation/read/deprecate routes prevents
               sensitive child assessment data from being cached by proxies or browsers.
         """
-        content_length = request.headers.get("content-length")
-        if content_length is not None:
-            try:
-                if int(content_length) > settings.max_payload_bytes + 4096:
+        trace_tokens = bind_cloud_trace_context(
+            request.headers.get("x-cloud-trace-context"),
+            project_id=settings.bq_project_id or settings.gcs_project_id,
+        )
+        try:
+            content_length = request.headers.get("content-length")
+            if content_length is not None:
+                try:
+                    if int(content_length) > settings.max_payload_bytes + 4096:
+                        return Response(
+                            content='{"detail":"Request payload too large."}',
+                            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                            media_type="application/json",
+                        )
+                except ValueError:
                     return Response(
-                        content='{"detail":"Request payload too large."}',
-                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                        content='{"detail":"Invalid Content-Length header."}',
+                        status_code=status.HTTP_400_BAD_REQUEST,
                         media_type="application/json",
                     )
-            except ValueError:
-                return Response(
-                    content='{"detail":"Invalid Content-Length header."}',
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    media_type="application/json",
-                )
 
-        response: Response = await call_next(request)
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        if not request.url.path.startswith(_DOCS_PATH_PREFIXES):
-            response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        if request.url.path.startswith(("/evaluate", "/read", "/deprecate")):
-            response.headers["Cache-Control"] = "no-store"
-        return response
+            response: Response = await call_next(request)
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            if not request.url.path.startswith(_DOCS_PATH_PREFIXES):
+                response.headers["X-Frame-Options"] = "DENY"
+            response.headers["Referrer-Policy"] = "no-referrer"
+            if request.url.path.startswith(("/evaluate", "/read", "/deprecate")):
+                response.headers["Cache-Control"] = "no-store"
+            return response
+        finally:
+            reset_cloud_trace_context(trace_tokens)
 
     @application.get("/docs", include_in_schema=False)
     async def custom_swagger_ui_html() -> HTMLResponse:
@@ -455,6 +478,7 @@ def create_app() -> FastAPI:
             "version": settings.app_version,
             "docs": "/docs",
             "health": "/health",
+            "ready": "/ready",
         }
 
     @application.post(

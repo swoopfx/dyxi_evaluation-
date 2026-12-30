@@ -25,6 +25,9 @@ substitutions:
 
 options:
   logging: CLOUD_LOGGING_ONLY
+  machineType: E2_HIGHCPU_8
+
+timeout: "1800s"
 
 steps:
   # 1. Build production container image from Dockerfile (runs Uvicorn directly)
@@ -74,11 +77,11 @@ steps:
       - --task-timeout
       - "300s"
       - --memory
-      - "512Mi"
+      - "1Gi"
       - --cpu
       - "1"
       - --set-env-vars
-      - "GCS_BUCKET_NAME=${_GCS_BUCKET_NAME},GCS_BASE_PREFIX=${_GCS_BASE_PREFIX},GCS_PROJECT_ID=${PROJECT_ID},BQ_PROJECT_ID=${PROJECT_ID},BQ_DATASET_ID=${_BQ_DATASET_ID},BQ_LOCATION=${_BQ_LOCATION},BQ_ENABLED=true,REQUIRE_API_KEY=true"
+      - "GCS_BUCKET_NAME=${_GCS_BUCKET_NAME},GCS_BASE_PREFIX=${_GCS_BASE_PREFIX},GCS_PROJECT_ID=${PROJECT_ID},BQ_PROJECT_ID=${PROJECT_ID},BQ_DATASET_ID=${_BQ_DATASET_ID},BQ_LOCATION=${_BQ_LOCATION},BQ_ENABLED=true,SECRET_MANAGER_PROJECT_ID=${PROJECT_ID},SECRET_MANAGER_ENABLED=true,REQUIRE_API_KEY=true"
       - --set-secrets
       - "GEMINI_API_KEY=gemini-api-key:latest,OPENAI_API_KEY=openai-api-key:latest,DEEPSEEK_API_KEY=deepseek-api-key:latest,API_KEY=dyxi-api-key:latest"
 
@@ -116,6 +119,9 @@ steps:
       - "${_RUNTIME_SA}"
       - --port
       - "8080"
+      - --execution-environment
+      - "gen2"
+      - --cpu-boost
       - --memory
       - "4Gi"
       - --cpu
@@ -129,7 +135,7 @@ steps:
       - --max-instances
       - "${_MAX_INSTANCES}"
       - --set-env-vars
-      - "GCS_BUCKET_NAME=${_GCS_BUCKET_NAME},GCS_BASE_PREFIX=${_GCS_BASE_PREFIX},GCS_PROJECT_ID=${PROJECT_ID},GCS_MAX_CONTEXT_CHARS=1000000,DOCLING_DO_TABLE_STRUCTURE=true,DOCLING_TABLE_MODE=accurate,DOCLING_DO_FORMULA_ENRICHMENT=true,BQ_PROJECT_ID=${PROJECT_ID},BQ_DATASET_ID=${_BQ_DATASET_ID},BQ_LOCATION=${_BQ_LOCATION},BQ_ENABLED=true,REQUIRE_API_KEY=true"
+      - "GCS_BUCKET_NAME=${_GCS_BUCKET_NAME},GCS_BASE_PREFIX=${_GCS_BASE_PREFIX},GCS_PROJECT_ID=${PROJECT_ID},GCS_MAX_CONTEXT_CHARS=1000000,DOCLING_DO_TABLE_STRUCTURE=true,DOCLING_TABLE_MODE=accurate,DOCLING_DO_FORMULA_ENRICHMENT=true,BQ_PROJECT_ID=${PROJECT_ID},BQ_DATASET_ID=${_BQ_DATASET_ID},BQ_LOCATION=${_BQ_LOCATION},BQ_ENABLED=true,SECRET_MANAGER_PROJECT_ID=${PROJECT_ID},SECRET_MANAGER_ENABLED=true,REQUIRE_API_KEY=true"
       - --set-secrets
       - "GEMINI_API_KEY=gemini-api-key:latest,OPENAI_API_KEY=openai-api-key:latest,DEEPSEEK_API_KEY=deepseek-api-key:latest,API_KEY=dyxi-api-key:latest"
       - --no-allow-unauthenticated

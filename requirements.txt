@@ -125,12 +125,14 @@ google-api-core==2.46.2
     # via
     #   google-cloud-bigquery
     #   google-cloud-core
+    #   google-cloud-secret-manager
     #   google-cloud-storage
 google-auth==2.63.7
     # via
     #   google-api-core
     #   google-cloud-bigquery
     #   google-cloud-core
+    #   google-cloud-secret-manager
     #   google-cloud-storage
 google-cloud-bigquery==3.47.2
     # via dyxi-ingest
@@ -138,6 +140,8 @@ google-cloud-core==2.9.2
     # via
     #   google-cloud-bigquery
     #   google-cloud-storage
+google-cloud-secret-manager==2.34.0
+    # via dyxi-ingest
 google-cloud-storage==3.18.2
     # via dyxi-ingest
 google-crc32c==1.9.1
@@ -151,11 +155,17 @@ google-resumable-media==2.11.1
 googleapis-common-protos==1.76.0
     # via
     #   google-api-core
+    #   grpc-google-iam-v1
     #   grpcio-status
     #   opentelemetry-exporter-otlp-proto-http
+grpc-google-iam-v1==0.14.6
+    # via google-cloud-secret-manager
 grpcio==1.86.1
     # via
     #   google-api-core
+    #   google-cloud-secret-manager
+    #   googleapis-common-protos
+    #   grpc-google-iam-v1
     #   grpcio-status
 grpcio-status==1.86.1
     # via google-api-core
@@ -405,11 +415,15 @@ propcache==0.5.4
     #   aiohttp
     #   yarl
 proto-plus==1.29.0
-    # via google-api-core
+    # via
+    #   google-api-core
+    #   google-cloud-secret-manager
 protobuf==7.37.1
     # via
     #   google-api-core
+    #   google-cloud-secret-manager
     #   googleapis-common-protos
+    #   grpc-google-iam-v1
     #   grpcio-status
     #   opentelemetry-proto
     #   proto-plus

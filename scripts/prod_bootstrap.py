@@ -274,6 +274,7 @@ def run_bootstrap(
         "Production bootstrap checks passed; service is ready for Cloud Run traffic.",
         cfg=active_cfg,
         summary={
+            "config_source": active_cfg.config_source,
             "dataset_fqn": bq_status["dataset_fqn"],
             "provisioned": bq_status["provisioned"],
             "llm_keys_present": llm_keys,

@@ -229,6 +229,23 @@ for SECRET in gemini-api-key openai-api-key deepseek-api-key dyxi-api-key; do
 done
 ```
 
+### Runtime Configuration Resolution (`.env` → Cloud Run Env Vars + Secret Manager)
+[config.py](../config.py) checks whether the root `.env` file exists before loading settings:
+1. **Local Development (`.env` exists)**: Loads settings from `.env` (and OS environment variables); Google Cloud Secret Manager is not called.
+2. **Cloud Run / Production (`.env` absent, excluded by `.dockerignore`)**:
+   - Loads non-secret settings (and any env-mounted secrets) from **Cloud Run environment variables**.
+   - Automatically fetches any unset credentials (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `API_KEY`) directly from **Google Cloud Secret Manager** using Cloud Run's attached Service Account identity (`ADC` / `roles/secretmanager.secretAccessor`).
+   - Default Secret Manager IDs match the table below and can be overridden via environment variables (supports `secret-id`, `secret-id:version`, or full `projects/.../secrets/.../versions/...` paths):
+
+| Config Field | Cloud Run Env Var | Override Env Var | Default Secret Manager ID |
+| --- | --- | --- | --- |
+| `gemini_api_key` | `GEMINI_API_KEY` | `SM_SECRET_GEMINI_API_KEY` | `gemini-api-key` |
+| `openai_api_key` | `OPENAI_API_KEY` | `SM_SECRET_OPENAI_API_KEY` | `openai-api-key` |
+| `deepseek_api_key` | `DEEPSEEK_API_KEY` | `SM_SECRET_DEEPSEEK_API_KEY` | `deepseek-api-key` |
+| `api_key` | `API_KEY` | `SM_SECRET_API_KEY` | `dyxi-api-key` |
+
+Project ID resolution order for Secret Manager: `SECRET_MANAGER_PROJECT_ID` → `BQ_PROJECT_ID` → `GCS_PROJECT_ID` → `GOOGLE_CLOUD_PROJECT` → `GCLOUD_PROJECT` → ADC project.
+
 ---
 
 ## 7. BigQuery Schema & One-Time Bootstrap Flow
@@ -291,7 +308,7 @@ gcloud builds triggers create github \
 | `push-image` | Pushes both tags to Artifact Registry | Cloud Build |
 | `deploy-bootstrap-job` | Upserts `dyxi-ingest-bootstrap` (`--tasks 1 --max-retries 0 --task-timeout 300s`) | Cloud Run Jobs |
 | `run-bootstrap-once` | Runs `python scripts/prod_bootstrap.py` **once** (`--wait`); blocks rollout on failure | Cloud Run Jobs |
-| `deploy-service` | Deploys `dyxi-ingest` (`--memory 1Gi --cpu 1 --timeout 120 --concurrency 20`) | Cloud Run Service |
+| `deploy-service` | Deploys `dyxi-ingest` (`--execution-environment gen2 --cpu-boost --memory 4Gi --cpu 2 --timeout 300 --concurrency 10`) | Cloud Run Service |
 
 ---
 
@@ -313,9 +330,9 @@ gcloud run jobs deploy "${BOOTSTRAP_JOB_NAME}" \
   --tasks 1 \
   --max-retries 0 \
   --task-timeout 300s \
-  --memory 512Mi \
+  --memory 1Gi \
   --cpu 1 \
-  --set-env-vars "GCS_BUCKET_NAME=${GCS_BUCKET_NAME},GCS_PROJECT_ID=${PROJECT_ID},BQ_PROJECT_ID=${PROJECT_ID},BQ_DATASET_ID=${BQ_DATASET_ID},BQ_LOCATION=${BQ_LOCATION},BQ_ENABLED=true,REQUIRE_API_KEY=true" \
+  --set-env-vars "GCS_BUCKET_NAME=${GCS_BUCKET_NAME},GCS_PROJECT_ID=${PROJECT_ID},BQ_PROJECT_ID=${PROJECT_ID},BQ_DATASET_ID=${BQ_DATASET_ID},BQ_LOCATION=${BQ_LOCATION},BQ_ENABLED=true,SECRET_MANAGER_PROJECT_ID=${PROJECT_ID},SECRET_MANAGER_ENABLED=true,REQUIRE_API_KEY=true" \
   --set-secrets "GEMINI_API_KEY=gemini-api-key:latest,OPENAI_API_KEY=openai-api-key:latest,DEEPSEEK_API_KEY=deepseek-api-key:latest,API_KEY=dyxi-api-key:latest"
 
 gcloud run jobs execute "${BOOTSTRAP_JOB_NAME}" --region "${REGION}" --wait
@@ -326,13 +343,15 @@ gcloud run deploy "${SERVICE_NAME}" \
   --region "${REGION}" \
   --service-account "${RUNTIME_SA}" \
   --port 8080 \
-  --memory 1Gi \
-  --cpu 1 \
-  --timeout 120 \
-  --concurrency 20 \
+  --execution-environment gen2 \
+  --cpu-boost \
+  --memory 4Gi \
+  --cpu 2 \
+  --timeout 300 \
+  --concurrency 10 \
   --min-instances 0 \
   --max-instances 10 \
-  --set-env-vars "GCS_BUCKET_NAME=${GCS_BUCKET_NAME},GCS_PROJECT_ID=${PROJECT_ID},BQ_PROJECT_ID=${PROJECT_ID},BQ_DATASET_ID=${BQ_DATASET_ID},BQ_LOCATION=${BQ_LOCATION},BQ_ENABLED=true,REQUIRE_API_KEY=true" \
+  --set-env-vars "GCS_BUCKET_NAME=${GCS_BUCKET_NAME},GCS_PROJECT_ID=${PROJECT_ID},GCS_MAX_CONTEXT_CHARS=1000000,DOCLING_DO_TABLE_STRUCTURE=true,DOCLING_TABLE_MODE=accurate,DOCLING_DO_FORMULA_ENRICHMENT=true,BQ_PROJECT_ID=${PROJECT_ID},BQ_DATASET_ID=${BQ_DATASET_ID},BQ_LOCATION=${BQ_LOCATION},BQ_ENABLED=true,SECRET_MANAGER_PROJECT_ID=${PROJECT_ID},SECRET_MANAGER_ENABLED=true,REQUIRE_API_KEY=true" \
   --set-secrets "GEMINI_API_KEY=gemini-api-key:latest,OPENAI_API_KEY=openai-api-key:latest,DEEPSEEK_API_KEY=deepseek-api-key:latest,API_KEY=dyxi-api-key:latest" \
   --no-allow-unauthenticated
 ```
@@ -367,7 +386,9 @@ uv run fastapi dev src/web/main.py
 | `--concurrency` | `10` | Balances concurrent Docling conversions and async LLM calls within 4Gi memory |
 | `--min-instances` | `0` (stage) / `1` (prod) | Set `1` in production to eliminate cold-start import latency |
 | `--max-instances` | `10` | Caps peak LLM and BigQuery spend |
-| Health Probe | `GET /health` on `8080` | Fast liveness check with zero external GCS/BigQuery/LLM calls |
+| Health & Readiness Probes | `GET /health` & `GET /ready` on `8080` | `/health` is an instant liveness probe; `/ready` verifies config & pre-baked Docling models (`/app/models/docling`) with zero external API calls |
+| Execution Env & CPU Boost | `--execution-environment gen2 --cpu-boost` | Full Linux compatibility for PyTorch/Docling plus faster cold-start boot |
+| Logging & Trace | Cloud Logging JSON + `X-Cloud-Trace-Context` | Single-line JSON logs with accurate severities and request trace correlation |
 | IAM Auth | `--no-allow-unauthenticated` | Requires Cloud Run IAM `roles/run.invoker` + application `X-API-Key` |
 
 ### Granting Calling Services IAM Invoker Permission
@@ -407,8 +428,9 @@ SERVICE_URL="$(gcloud run services describe "${SERVICE_NAME}" --region "${REGION
 ID_TOKEN="$(gcloud auth print-identity-token)"
 API_KEY="$(gcloud secrets versions access latest --secret=dyxi-api-key)"
 
-# 1. Health check
+# 1. Liveness & readiness checks
 curl -fsS -H "Authorization: Bearer ${ID_TOKEN}" "${SERVICE_URL}/health"
+curl -fsS -H "Authorization: Bearer ${ID_TOKEN}" "${SERVICE_URL}/ready"
 
 # 2. Evaluate gameplay (GCS -> LiteLLM -> 11 BigQuery tables via ADC)
 curl -fsS -X POST "${SERVICE_URL}/evaluate" \
@@ -417,10 +439,10 @@ curl -fsS -X POST "${SERVICE_URL}/evaluate" \
   -H "Content-Type: application/json" \
   -d '{
     "user_id": "smoke_user_1",
-    "child_age": 8,
     "game_name": "phoneme_dash",
     "game_id": "phoneme_dash_v1",
     "game_payload": {
+      "child_info": {"age": 8},
       "child_gameplay_metric": {"accuracy": 0.82, "avg_response_latency_ms": 2300}
     }
   }'

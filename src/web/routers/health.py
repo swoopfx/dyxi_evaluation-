@@ -1,35 +1,91 @@
-"""Health-check router for liveness and readiness probes.
+"""Health and readiness probe router for Google Cloud Run.
 
 What:
-    Exposes `GET /health` returning service status, name, and version.
+    Exposes:
+      * `GET /health`: Fast, unauthenticated liveness probe returning service metadata.
+      * `GET /ready`: Lightweight startup/readiness probe validating that required
+        runtime configuration (GCS bucket, LLM keys, BigQuery target, API key, and
+        pre-baked Docling model directory if configured) is loaded without making
+        external network or paid API calls.
 
 Why:
-    Load balancers, Kubernetes/Cloud Run health checks, and monitoring tools need
-    a lightweight, unauthenticated endpoint that never triggers paid GCS, BigQuery,
-    or LLM calls.
+    Cloud Run liveness probes need an instant zero-dependency check (`/health`),
+    while startup/readiness probes and deployment smoke checks benefit from verifying
+    configuration completeness (`/ready`) without exposing secret values.
 """
 
-from fastapi import APIRouter
+from __future__ import annotations
+
+from pathlib import Path
+
+from fastapi import APIRouter, Response, status
 from pydantic import BaseModel
 
 from web.config import settings
+from web.logging_config import is_cloud_run
 
 router = APIRouter(tags=["health"])
 
 
 class HealthResponse(BaseModel):
-    """Typed response payload for the `/health` probe."""
+    """Typed response payload for the `/health` liveness probe."""
 
     status: str
     service: str
     version: str
+    environment: str
+    config_source: str
 
 
-@router.get("/health", response_model=HealthResponse, summary="Health check")
+class ReadinessResponse(BaseModel):
+    """Typed response payload for the `/ready` startup/readiness probe."""
+
+    status: str
+    service: str
+    version: str
+    environment: str
+    config_source: str
+    checks: dict[str, bool]
+
+
+def _has_value(value: str | None) -> bool:
+    return bool(value and value.strip())
+
+
+@router.get("/health", response_model=HealthResponse, summary="Liveness health check")
 async def health_check() -> HealthResponse:
     """Return service liveness metadata without touching external dependencies."""
     return HealthResponse(
         status="ok",
         service=settings.app_name,
         version=settings.app_version,
+        environment="cloud_run" if is_cloud_run() else "local",
+        config_source=settings.config_source,
+    )
+
+
+@router.get("/ready", response_model=ReadinessResponse, summary="Readiness probe")
+async def readiness_check(response: Response) -> ReadinessResponse:
+    """Verify local runtime configuration readiness without triggering paid API calls."""
+    docling_path = (settings.docling_artifacts_path or "").strip()
+    checks: dict[str, bool] = {
+        "gcs_bucket_configured": _has_value(settings.gcs_bucket_name),
+        "gemini_api_key_configured": _has_value(settings.gemini_api_key),
+        "openai_api_key_configured": _has_value(settings.openai_api_key),
+        "deepseek_api_key_configured": _has_value(settings.deepseek_api_key),
+        "bigquery_configured": (not settings.bq_enabled) or _has_value(settings.bq_dataset_id),
+        "api_key_configured": (not settings.require_api_key) or _has_value(settings.api_key),
+        "docling_artifacts_ready": (not docling_path) or Path(docling_path).is_dir(),
+    }
+    all_ready = all(checks.values())
+    if not all_ready:
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+
+    return ReadinessResponse(
+        status="ready" if all_ready else "not_ready",
+        service=settings.app_name,
+        version=settings.app_version,
+        environment="cloud_run" if is_cloud_run() else "local",
+        config_source=settings.config_source,
+        checks=checks,
     )

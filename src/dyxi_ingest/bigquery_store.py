@@ -46,6 +46,9 @@ _BIGQUERY_ADC_SCOPES: tuple[str, ...] = ("https://www.googleapis.com/auth/bigque
 _NULL_STRINGS: frozenset[str] = frozenset({"", "null", "none", "n/a"})
 
 DDL_SQL_PATH = PROJECT_ROOT / "sql" / "bigquery_create_tables.sql"
+_DEFAULT_DDL_PROJECT_ID = "dyxi-502320"
+_DEFAULT_DDL_DATASET_ID = "game_evaluation_stage"
+_DEFAULT_DDL_LOCATION = "europe-west4"
 
 # Insertion & creation order: parents always come before dependent child tables.
 TABLE_PRIMARY_KEYS: dict[str, str] = {
@@ -227,6 +230,14 @@ def render_create_tables_sql(
         .replace("{{PROJECT_ID}}", project_id)
         .replace("{{DATASET_ID}}", dataset_id)
         .replace("{{LOCATION}}", location)
+        .replace(
+            f"`{_DEFAULT_DDL_PROJECT_ID}.{_DEFAULT_DDL_DATASET_ID}",
+            f"`{project_id}.{dataset_id}",
+        )
+        .replace(
+            f"location = '{_DEFAULT_DDL_LOCATION}'",
+            f"location = '{location}'",
+        )
     )
 
 
