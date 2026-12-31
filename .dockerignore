@@ -9,7 +9,6 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
-bigquery_erd.png
 docs/
 scripts/deploy_cloud_run.ps1
 scripts/sync_env_to_cloud_run.ps1

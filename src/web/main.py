@@ -2,19 +2,20 @@
 
 What:
     Exposes the secured REST endpoints for the child gameplay evaluation lifecycle:
-      * `GET /` & `GET /health`: Service metadata and liveness probe
-      * `POST /evaluate`: Reads game docs recursively from GCS (`game_name`), renders
-        the static system prompt + variable user prompt, calls LiteLLM (Gemini primary
-        with GPT/DeepSeek least-busy fallbacks), and inserts normalized rows into BigQuery
+      * `GET /`, `GET /health`, `GET /ready`: Service metadata and Cloud Run probes
+      * `POST /evaluate`: Reads game docs recursively from GCS (`<game_name>/information/`
+        and `<game_name>/evaluation/`), renders the static system prompt + variable user
+        prompt, calls LiteLLM (Gemini primary with GPT/DeepSeek least-busy fallbacks),
+        and persists normalized rows across 11 PostgreSQL/MySQL tables in one transaction
       * `GET /read/{user_id}`: Reads all active (`is_deprecated = FALSE`) evaluations
-        for a user across all games via BigQuery SQL JOINs
+        for a user across all games via relational SQL joins
       * `GET /read/{user_id}/{game_id}`: Reads active evaluations filtered by both
         `user_id` and `game_id`
       * `PATCH /deprecate/{user_id}`: Marks all active evaluations for `user_id` as
         `is_deprecated = TRUE`
 
 Why:
-    Provides an async, defense-in-depth HTTP facade that keeps blocking GCS/BigQuery
+    Provides an async, defense-in-depth HTTP facade that keeps blocking GCS/database
     SDK calls off the event loop (`asyncio.to_thread`), enforces strict input/auth/rate
     controls, and never leaks internal bucket names, credentials, or stack traces.
 """
@@ -40,10 +41,11 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from dyxi_ingest.bigquery_store import (
-    BigQueryConfigurationError,
-    BigQueryStoreError,
+from dyxi_ingest.database_store import (
+    DatabaseConfigurationError,
+    DatabaseStoreError,
     deprecate_user_evaluations,
+    dispose_cached_engines,
     insert_evaluation_records,
     read_evaluations_by_user,
 )
@@ -82,7 +84,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 _DOCS_PATH_PREFIXES = ("/docs", "/redoc", "/openapi.json", "/static")
 
 # Strict allowlist regexes block path traversal (`..`, `/`, `\`), control characters,
-# and unexpected symbols in `user_id`, `game_name`, and `game_id` before hitting GCS or BigQuery.
+# and unexpected symbols in `user_id`, `game_name`, and `game_id` before hitting GCS or the database.
 _SAFE_USER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 _SAFE_GAME_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
@@ -103,30 +105,30 @@ def _validate_path_identifier(value: str, pattern: re.Pattern[str], error_messag
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
-async def _run_bigquery_op(
+async def _run_database_op(
     fn: Any,
     *,
     action: str,
     failure_detail: str,
     **kwargs: Any,
 ) -> Any:
-    """Execute a blocking BigQuery call off the event loop with uniform sanitized error handling."""
+    """Execute a blocking SQLAlchemy database call off the event loop with uniform sanitized errors."""
     try:
         return await asyncio.to_thread(fn, **kwargs)
-    except BigQueryConfigurationError:
-        logger.error("BigQuery configuration error while %s.", action)
+    except DatabaseConfigurationError:
+        logger.error("Database configuration error while %s.", action)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Analytics storage service is not properly configured.",
+            detail="Database storage service is not properly configured.",
         ) from None
-    except BigQueryStoreError:
-        logger.error("BigQuery operation failed while %s.", action)
+    except DatabaseStoreError:
+        logger.error("Database operation failed while %s.", action)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=failure_detail,
         ) from None
     except Exception:
-        logger.exception("Unexpected BigQuery error while %s.", action)
+        logger.exception("Unexpected database error while %s.", action)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=failure_detail,
@@ -171,8 +173,8 @@ class EvaluationResponse(BaseModel):
     game_name: str
     files_processed: list[str]
     context_truncated: bool
-    stored_in_bigquery: bool
-    bq_inserted_counts: dict[str, int] | None = None
+    stored_in_database: bool
+    db_inserted_counts: dict[str, int] | None = None
     evaluation_result: dict[str, Any]
 
 
@@ -331,7 +333,7 @@ async def _fetch_evaluations(
         window_seconds=settings.rate_limit_window_seconds,
     )
 
-    records = await _run_bigquery_op(
+    records = await _run_database_op(
         read_evaluations_by_user,
         action="reading evaluations",
         failure_detail="Failed to retrieve evaluation records.",
@@ -355,14 +357,16 @@ async def _fetch_evaluations(
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     logger.info(
-        "Starting %s v%s (environment=%s, config_source=%s, bq_enabled=%s)",
+        "Starting %s v%s (environment=%s, config_source=%s, db_enabled=%s, db_dialect=%s)",
         settings.app_name,
         settings.app_version,
         "cloud_run" if is_cloud_run() else "local",
         settings.config_source,
-        settings.bq_enabled,
+        settings.db_enabled,
+        settings.db_dialect,
     )
     yield
+    dispose_cached_engines()
     logger.info("Shutting down %s cleanly.", settings.app_name)
 
 
@@ -404,7 +408,7 @@ def create_app() -> FastAPI:
         """
         trace_tokens = bind_cloud_trace_context(
             request.headers.get("x-cloud-trace-context"),
-            project_id=settings.bq_project_id or settings.gcs_project_id,
+            project_id=settings.gcs_project_id or settings.secret_manager_project_id,
         )
         try:
             content_length = request.headers.get("content-length")
@@ -469,7 +473,7 @@ def create_app() -> FastAPI:
         "/evaluate",
         response_model=EvaluationResponse,
         tags=["evaluation"],
-        summary="Evaluate child gameplay using GCS documentation, LiteLLM, and BigQuery",
+        summary="Evaluate child gameplay using GCS documentation, LiteLLM, and PostgreSQL/MySQL",
         dependencies=[Depends(verify_api_key)],
     )
     async def evaluate_gameplay(
@@ -559,11 +563,15 @@ def create_app() -> FastAPI:
         resolved_game_id = payload.game_id or payload.game_name
         evaluation_id: str | None = None
         created_at: str | None = None
-        stored_in_bigquery = False
-        bq_inserted_counts: dict[str, int] | None = None
+        stored_in_database = False
+        db_inserted_counts: dict[str, int] | None = None
 
-        if settings.bq_enabled and settings.bq_dataset_id:
-            bq_result = await _run_bigquery_op(
+        has_db_target = bool(
+            (settings.database_url and settings.database_url.strip())
+            or (settings.db_name and settings.db_name.strip())
+        )
+        if settings.db_enabled and has_db_target:
+            db_result = await _run_database_op(
                 insert_evaluation_records,
                 action=f"persisting evaluation for game '{payload.game_name}'",
                 failure_detail="Failed to persist evaluation records.",
@@ -572,10 +580,10 @@ def create_app() -> FastAPI:
                 evaluation_payload=validated_result,
                 cfg=settings,
             )
-            evaluation_id = bq_result.evaluation_id
-            created_at = bq_result.created_at
-            stored_in_bigquery = True
-            bq_inserted_counts = bq_result.inserted_counts
+            evaluation_id = db_result.evaluation_id
+            created_at = db_result.created_at
+            stored_in_database = True
+            db_inserted_counts = db_result.inserted_counts
 
         return EvaluationResponse(
             evaluation_id=evaluation_id,
@@ -585,8 +593,8 @@ def create_app() -> FastAPI:
             game_name=payload.game_name,
             files_processed=[doc.relative_path for doc in gcs_context.documents],
             context_truncated=gcs_context.truncated,
-            stored_in_bigquery=stored_in_bigquery,
-            bq_inserted_counts=bq_inserted_counts,
+            stored_in_database=stored_in_database,
+            db_inserted_counts=db_inserted_counts,
             evaluation_result=validated_result,
         )
 
@@ -655,7 +663,7 @@ def create_app() -> FastAPI:
             window_seconds=settings.rate_limit_window_seconds,
         )
 
-        updated_count = await _run_bigquery_op(
+        updated_count = await _run_database_op(
             deprecate_user_evaluations,
             action="deprecating evaluations for user",
             failure_detail="Failed to update evaluation deprecation status.",

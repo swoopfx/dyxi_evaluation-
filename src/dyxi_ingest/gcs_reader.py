@@ -710,7 +710,7 @@ _GCS_ADC_SCOPES: tuple[str, ...] = ("https://www.googleapis.com/auth/devstorage.
 
 def _create_gcs_client(cfg: Config) -> storage.Client:
     """Instantiate a GCS client using Cloud Run ADC (default) or an optional local key path."""
-    project_id = (cfg.gcs_project_id or cfg.bq_project_id or "").strip() or None
+    project_id = (cfg.gcs_project_id or cfg.secret_manager_project_id or "").strip() or None
     if cfg.gcs_credentials_path:
         cred_path = Path(cfg.gcs_credentials_path).expanduser().resolve()
         if not cred_path.is_file():

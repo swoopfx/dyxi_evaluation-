@@ -8,7 +8,7 @@ What:
 Why:
     Keeping prompt contracts in one dedicated module prevents drift between the
     evaluation instructions, the FastAPI `/evaluate` route, and the 4-key JSON
-    schema expected by the BigQuery storage pipeline.
+    schema expected by the relational database storage pipeline.
 """
 
 from __future__ import annotations

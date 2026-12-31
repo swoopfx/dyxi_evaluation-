@@ -2,9 +2,9 @@
 
 What:
     Centralizes all runtime settings (LLM providers, LiteLLM router tuning,
-    Google Cloud Storage limits, Google BigQuery targets, API security guards,
-    and FastAPI server options). At load time it first checks whether the root
-    `.env` file exists:
+    Google Cloud Storage limits, PostgreSQL/MySQL database connections, API
+    security guards, and FastAPI server options). At load time it first checks
+    whether the root `.env` file exists:
       - If `.env` exists (local development): loads settings from `.env` + OS env.
       - If `.env` does NOT exist (Google Cloud Run / production): loads settings
         from Cloud Run environment variables and retrieves missing credentials
@@ -40,11 +40,12 @@ SECRET_MANAGER_FIELD_MAP: dict[str, tuple[str, str, str]] = {
     "openai_api_key": ("OPENAI_API_KEY", "SM_SECRET_OPENAI_API_KEY", "openai-api-key"),
     "deepseek_api_key": ("DEEPSEEK_API_KEY", "SM_SECRET_DEEPSEEK_API_KEY", "deepseek-api-key"),
     "api_key": ("API_KEY", "SM_SECRET_API_KEY", "dyxi-api-key"),
+    "database_url": ("DATABASE_URL", "SM_SECRET_DATABASE_URL", "dyxi-database-url"),
+    "db_password": ("DB_PASSWORD", "SM_SECRET_DB_PASSWORD", "dyxi-db-password"),
 }
 
 _SM_PROJECT_ENV_VARS: tuple[str, ...] = (
     "SECRET_MANAGER_PROJECT_ID",
-    "BQ_PROJECT_ID",
     "GCS_PROJECT_ID",
     "GOOGLE_CLOUD_PROJECT",
     "GCLOUD_PROJECT",
@@ -104,9 +105,17 @@ class GoogleCloudSecretManagerSettingsSource(PydanticBaseSettingsSource):
             return {}
 
         # Only query Secret Manager for credentials not already populated via init kwargs or Cloud Run env vars.
+        has_db_url_env = bool(os.getenv("DATABASE_URL", "").strip()) or "database_url" in self._skip_fields
+        has_db_components_env = bool(os.getenv("DB_USER", "").strip() and os.getenv("DB_NAME", "").strip())
+
         missing_fields: dict[str, str] = {}
         for field_name, (env_var, override_env_var, default_secret_id) in SECRET_MANAGER_FIELD_MAP.items():
             if field_name in self._skip_fields or os.getenv(env_var, "").strip():
+                continue
+            # Avoid noisy Secret Manager lookups for the unused DB auth mode.
+            if field_name == "database_url" and has_db_components_env:
+                continue
+            if field_name == "db_password" and (has_db_url_env or not has_db_components_env):
                 continue
             secret_ref = os.getenv(
                 override_env_var, "").strip() or default_secret_id
@@ -141,7 +150,7 @@ class GoogleCloudSecretManagerSettingsSource(PydanticBaseSettingsSource):
         )
         if not project_id:
             logger.warning(
-                "No .env file found and no GCP project ID is set (SECRET_MANAGER_PROJECT_ID / BQ_PROJECT_ID / ADC); "
+                "No .env file found and no GCP project ID is set (SECRET_MANAGER_PROJECT_ID / GCS_PROJECT_ID / ADC); "
                 "cannot fetch credentials from Google Cloud Secret Manager."
             )
             return {}
@@ -182,7 +191,7 @@ class GoogleCloudSecretManagerSettingsSource(PydanticBaseSettingsSource):
 
 
 class Config(BaseSettings):
-    """Application, GCS, BigQuery, security, and LLM configuration.
+    """Application, GCS, PostgreSQL/MySQL database, security, and LLM configuration.
 
     Loads from root `.env` when present; otherwise loads from Cloud Run environment
     variables and Google Cloud Secret Manager (via ADC).
@@ -293,19 +302,31 @@ class Config(BaseSettings):
     docling_document_timeout: float = 120.0
     docling_artifacts_path: str | None = None
 
-    # --- Google BigQuery Configuration ---
-    # Authenticates exclusively via Google Cloud Run's built-in Service Account
-    # identity (Application Default Credentials / `google.auth.default()`) with
-    # zero credential files. For local dev, run `gcloud auth application-default login`.
-    bq_project_id: str | None = None
-    bq_dataset_id: str | None = None
-    bq_location: str = "US"
-    bq_query_timeout: float = 60.0
-    bq_enabled: bool = True
+    # --- Relational Database Configuration (PostgreSQL or MySQL via SQLAlchemy) ---
+    # Supports either:
+    #   1. Full connection URI via `DATABASE_URL` (e.g., postgresql://... or mysql://...)
+    #   2. Google Cloud SQL Unix socket (`DB_INSTANCE_CONNECTION_NAME=project:region:instance`
+    #      mounted at `/cloudsql/<instance>` via `--add-cloudsql-instances`)
+    #   3. Component TCP settings (`DB_DIALECT`, `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`)
+    database_url: str | None = None
+    db_dialect: str = "postgresql"  # "postgresql" or "mysql"
+    db_host: str | None = None
+    db_port: int | None = None
+    db_name: str | None = None
+    db_user: str | None = None
+    db_password: str | None = None
+    db_ssl_mode: str | None = None
+    db_instance_connection_name: str | None = None
+    db_unix_socket_dir: str = "/cloudsql"
+    db_pool_size: int = 5
+    db_max_overflow: int = 5
+    db_pool_recycle: int = 1800
+    db_query_timeout: float = 30.0
+    db_enabled: bool = True
 
     # --- API Security Settings ---
     # `require_api_key` defaults to True (fail-closed) so the API never accidentally
-    # exposes paid LLM/GCS/BigQuery operations without authentication in production.
+    # exposes paid LLM/GCS/database operations without authentication in production.
     api_key: str | None = None
     require_api_key: bool = False
     max_payload_bytes: int = 512 * 1024  # 512 KiB max gameplay payload size

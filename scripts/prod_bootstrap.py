@@ -3,21 +3,21 @@
 What:
     Designed to run ONCE per deployment (as a single-task Google Cloud Run Job
     or Cloud Build pre-deploy step — NOT on every autoscaled container cold start):
-      1. Inspects Google BigQuery to verify the configured dataset (database), all
-         11 normalized evaluation tables, and the `is_deprecated` column exist. If
-         missing, creates/migrates them automatically and re-verifies readiness.
+      1. Connects to the configured PostgreSQL or MySQL database (TCP `DATABASE_URL`
+         or Google Cloud SQL Unix socket) and verifies all 11 normalized evaluation
+         tables and `evaluations.is_deprecated` exist. If missing, creates/migrates
+         them automatically and re-verifies readiness.
       2. Verifies that `GEMINI_API_KEY`, `OPENAI_API_KEY`, and `DEEPSEEK_API_KEY`
          are all present and non-placeholder; if any key is missing, emits a Google
          Cloud Error Reporting structured error to stderr and exits non-zero.
 
 Why:
     Running `prod_bootstrap.py` once at deployment time (via `cloudbuild.yaml` and a
-    Cloud Run Job with `--tasks=1 --max-retries=0`) avoids redundant BigQuery DDL
-    checks on every cold start / scale-out while blocking unhealthy revisions from
-    being deployed if BigQuery setup or LLM API keys fail validation.
+    Cloud Run Job with `--tasks=1 --max-retries=0`) avoids redundant DDL checks on
+    every cold start / scale-out while blocking unhealthy revisions from being
+    deployed if database setup or LLM API keys fail validation.
 
 Usage:
-    # Local / CI / Google Cloud Run Job (runs once and exits 0 or 1):
     uv run python scripts/prod_bootstrap.py
 """
 
@@ -32,7 +32,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-# Ensure root `config.py` and `src/` packages resolve cleanly regardless of CWD.
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = PROJECT_ROOT / "src"
 for p in (str(PROJECT_ROOT), str(SRC_DIR)):
@@ -40,14 +39,13 @@ for p in (str(PROJECT_ROOT), str(SRC_DIR)):
         sys.path.insert(0, p)
 
 from config import Config, config  # noqa: E402
-from dyxi_ingest.bigquery_store import (  # noqa: E402
-    BigQueryStoreError,
-    create_bigquery_client,
-    ensure_bigquery_tables,
-    inspect_bigquery_schema,
+from dyxi_ingest.database_store import (  # noqa: E402
+    DatabaseStoreError,
+    ensure_database_tables,
+    get_db_engine,
+    inspect_database_schema,
 )
 
-# Common template placeholders that must never be treated as valid production keys.
 _PLACEHOLDER_PREFIXES: tuple[str, ...] = (
     "your-",
     "replace-with-",
@@ -68,13 +66,7 @@ class BootstrapValidationError(RuntimeError):
 
 
 def _cloud_run_context(cfg: Config) -> dict[str, Any]:
-    """Collect standard Google Cloud Run runtime metadata from environment variables.
-
-    Why:
-        Attaching `K_SERVICE`, `K_REVISION`, `K_CONFIGURATION`, `CLOUD_RUN_JOB`,
-        and `CLOUD_RUN_EXECUTION` correlates bootstrap logs with the exact Cloud Run
-        revision or job execution in Cloud Logging and Cloud Error Reporting.
-    """
+    """Collect standard Google Cloud Run runtime metadata from environment variables."""
     return {
         "service": os.getenv("K_SERVICE") or os.getenv("CLOUD_RUN_JOB") or "dyxi-ingest",
         "revision": os.getenv("K_REVISION") or os.getenv("CLOUD_RUN_EXECUTION") or cfg.app_version,
@@ -92,14 +84,7 @@ def log_cloud_event(
     error: BaseException | None = None,
     **fields: Any,
 ) -> None:
-    """Emit a Google Cloud Logging / Cloud Error Reporting conformant JSON log line.
-
-    Why:
-        - Cloud Run automatically parses `severity`, `message`, and `timestamp` fields
-          from single-line JSON written to stdout/stderr.
-        - Including `@type: ReportedErrorEvent` and `serviceContext` on `ERROR`/`CRITICAL`
-          events triggers automatic aggregation in Google Cloud Error Reporting.
-    """
+    """Emit a Google Cloud Logging / Cloud Error Reporting conformant JSON log line."""
     ctx = _cloud_run_context(cfg)
     payload: dict[str, Any] = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -139,86 +124,66 @@ def _is_valid_secret(value: str | None) -> bool:
     return not any(lowered.startswith(prefix) for prefix in _PLACEHOLDER_PREFIXES)
 
 
-def check_and_provision_bigquery(
+def check_and_provision_database(
     *,
     cfg: Config,
-    bq_client: Any | None = None,
+    engine: Any | None = None,
 ) -> dict[str, Any]:
-    """Verify BigQuery dataset and all 11 tables exist; create them automatically if absent.
-
-    Why:
-        Ensures first-time Cloud Run deployments or fresh environments self-provision
-        the normalized BigQuery schema before serving traffic, while existing deployments
-        verify schema health without unnecessary DDL writes.
-    """
-    if os.getenv("K_SERVICE") or os.getenv("CLOUD_RUN_JOB"):
-        if os.getenv("GOOGLE_APPLICATION_CREDENTIALS"):
-            log_cloud_event(
-                "WARNING",
-                "GOOGLE_APPLICATION_CREDENTIALS is set on Cloud Run; remove key files and rely on the attached Service Account identity (ADC).",
-                cfg=cfg,
-            )
-
+    """Verify PostgreSQL/MySQL connectivity and all 11 normalized tables; create if absent."""
     log_cloud_event(
         "INFO",
-        "Checking BigQuery dataset and table availability via Application Default Credentials.",
+        "Checking relational database connectivity and schema availability.",
         cfg=cfg,
-        auth_mode="application_default_credentials",
-        bq_project_id=cfg.bq_project_id or cfg.gcs_project_id,
-        bq_dataset_id=cfg.bq_dataset_id,
-        bq_location=cfg.bq_location,
+        db_dialect=cfg.db_dialect,
+        cloud_sql_instance=cfg.db_instance_connection_name or None,
     )
 
-    client = bq_client or create_bigquery_client(cfg)
-    status = inspect_bigquery_schema(client=client, cfg=cfg)
+    active_engine = engine or get_db_engine(cfg)
+    status = inspect_database_schema(engine=active_engine, cfg=cfg)
 
     if status["ready"]:
         log_cloud_event(
             "INFO",
-            "BigQuery dataset and all required tables are already available.",
+            "Database and all required normalized tables are already available.",
             cfg=cfg,
-            dataset_fqn=status["dataset_fqn"],
+            dialect=status["dialect"],
+            target=status["target"],
             table_count=len(status["existing_tables"]),
         )
         return {**status, "provisioned": False}
 
     log_cloud_event(
         "WARNING",
-        "BigQuery schema incomplete; creating missing dataset, tables, or columns.",
+        "Database schema incomplete; creating missing tables or columns.",
         cfg=cfg,
-        dataset_fqn=status["dataset_fqn"],
-        dataset_exists=status["dataset_exists"],
+        dialect=status["dialect"],
+        target=status["target"],
         missing_tables=status["missing_tables"],
         missing_columns=status["missing_columns"],
     )
 
-    created_tables = ensure_bigquery_tables(client=client, cfg=cfg)
-    verified = inspect_bigquery_schema(client=client, cfg=cfg)
+    ensured_tables = ensure_database_tables(engine=active_engine, cfg=cfg)
+    verified = inspect_database_schema(engine=active_engine, cfg=cfg)
 
     if not verified["ready"]:
         raise BootstrapValidationError(
-            f"BigQuery provisioning completed but schema is still incomplete: "
+            f"Database provisioning completed but schema is still incomplete: "
             f"missing_tables={verified['missing_tables']}, missing_columns={verified['missing_columns']}"
         )
 
     log_cloud_event(
         "INFO",
-        "BigQuery dataset and normalized tables provisioned and verified.",
+        "Database normalized tables provisioned and verified.",
         cfg=cfg,
-        dataset_fqn=verified["dataset_fqn"],
-        tables_ensured=len(created_tables),
+        dialect=verified["dialect"],
+        target=verified["target"],
+        tables_ensured=len(ensured_tables),
     )
     return {**verified, "provisioned": True}
 
 
 def check_llm_api_keys(*, cfg: Config) -> dict[str, bool]:
-    """Verify Gemini, OpenAI, and DeepSeek API keys are configured; raise if any are missing.
-
-    Why:
-        The LiteLLM router relies on Gemini as primary and OpenAI + DeepSeek as the
-        `least-busy` fallback pool. Failing startup immediately when any key is missing
-        prevents silent failover failures in production.
-    """
+    """Verify Gemini, OpenAI, and DeepSeek API keys are configured; raise if any are missing."""
     presence: dict[str, bool] = {}
     missing_keys: list[str] = []
 
@@ -250,13 +215,13 @@ def check_llm_api_keys(*, cfg: Config) -> dict[str, bool]:
 def run_bootstrap(
     *,
     cfg: Config | None = None,
-    bq_client: Any | None = None,
+    engine: Any | None = None,
 ) -> dict[str, Any]:
-    """Run all production bootstrap checks in order (BigQuery -> LLM keys -> deploy summary)."""
+    """Run all production bootstrap checks in order (Database -> LLM keys -> deploy summary)."""
     active_cfg = cfg or config
 
-    # 1. Check BigQuery database (dataset) and tables first; create if missing.
-    bq_status = check_and_provision_bigquery(cfg=active_cfg, bq_client=bq_client)
+    # 1. Check PostgreSQL/MySQL schema first; create missing tables/columns automatically.
+    db_status = check_and_provision_database(cfg=active_cfg, engine=engine)
 
     # 2. Check required Gemini, OpenAI, and DeepSeek API keys; throw error if missing.
     llm_keys = check_llm_api_keys(cfg=active_cfg)
@@ -275,14 +240,15 @@ def run_bootstrap(
         cfg=active_cfg,
         summary={
             "config_source": active_cfg.config_source,
-            "dataset_fqn": bq_status["dataset_fqn"],
-            "provisioned": bq_status["provisioned"],
+            "db_dialect": db_status["dialect"],
+            "db_target": db_status["target"],
+            "provisioned": db_status["provisioned"],
             "llm_keys_present": llm_keys,
             "gcs_bucket_configured": bool(active_cfg.gcs_bucket_name),
         },
     )
     return {
-        "bigquery": bq_status,
+        "database": db_status,
         "llm_keys_present": llm_keys,
         "gcs_bucket_configured": bool(active_cfg.gcs_bucket_name),
         "api_auth_required": active_cfg.require_api_key,
@@ -292,7 +258,7 @@ def run_bootstrap(
 def main() -> int:
     """Execute one-time deployment bootstrap checks and exit 0 on success or 1 on failure."""
     argparse.ArgumentParser(
-        description="One-time Google Cloud Run deployment bootstrap: verify/create BigQuery schema and validate LLM keys."
+        description="One-time Google Cloud Run deployment bootstrap: verify/create PostgreSQL/MySQL schema and validate LLM keys."
     ).parse_args()
 
     try:
@@ -300,7 +266,7 @@ def main() -> int:
     except Exception as exc:
         msg = (
             str(exc)
-            if isinstance(exc, (BootstrapValidationError, BigQueryStoreError))
+            if isinstance(exc, (BootstrapValidationError, DatabaseStoreError))
             else f"Unexpected fatal error during production bootstrap: {exc}"
         )
         log_cloud_event("CRITICAL", msg, cfg=config, error=exc)

@@ -2,30 +2,33 @@
 
 What:
     Re-exports the core LLM routing helpers, prompt templates, recursive GCS
-    document reader, and BigQuery storage/query functions from one namespace.
+    document reader, and PostgreSQL/MySQL relational storage functions from one
+    namespace.
 
 Why:
     Provides a stable top-level import path (`from dyxi_ingest import ...`) so
     web routes, scripts, and downstream callers do not depend on internal file layout.
 """
 
-from dyxi_ingest.bigquery_store import (
-    BigQueryConfigurationError,
-    BigQueryInsertError,
-    BigQueryInsertResult,
-    BigQueryQueryError,
-    BigQueryStoreError,
+from dyxi_ingest.database_store import (
+    DatabaseConfigurationError,
+    DatabaseInsertError,
+    DatabaseInsertResult,
+    DatabaseQueryError,
+    DatabaseStoreError,
     NormalizedEvaluationRecords,
-    build_read_evaluations_sql,
-    create_bigquery_client,
+    create_db_engine,
     deprecate_evaluation,
     deprecate_user_evaluations,
-    ensure_bigquery_tables,
+    dispose_cached_engines,
+    ensure_database_tables,
+    get_create_tables_sql,
+    get_db_engine,
     insert_evaluation_records,
-    inspect_bigquery_schema,
+    inspect_database_schema,
     normalize_evaluation_records,
     read_evaluations_by_user,
-    render_create_tables_sql,
+    resolve_database_connection,
 )
 from dyxi_ingest.gcs_reader import (
     ExtractedDocument,
@@ -45,11 +48,11 @@ from dyxi_ingest.prompts import (
 )
 
 __all__ = [
-    "BigQueryConfigurationError",
-    "BigQueryInsertError",
-    "BigQueryInsertResult",
-    "BigQueryQueryError",
-    "BigQueryStoreError",
+    "DatabaseConfigurationError",
+    "DatabaseInsertError",
+    "DatabaseInsertResult",
+    "DatabaseQueryError",
+    "DatabaseStoreError",
     "ExtractedDocument",
     "GCSConfigurationError",
     "GCSFolderContext",
@@ -61,23 +64,25 @@ __all__ = [
     "USER_PROMPT_TEMPLATE",
     "acall_llm",
     "build_messages",
-    "build_read_evaluations_sql",
     "call_llm",
-    "create_bigquery_client",
+    "create_db_engine",
     "create_llm_router",
     "deprecate_evaluation",
     "deprecate_user_evaluations",
-    "ensure_bigquery_tables",
+    "dispose_cached_engines",
+    "ensure_database_tables",
     "format_evaluation_variables",
+    "get_create_tables_sql",
+    "get_db_engine",
     "get_docling_converter",
     "get_llm_router",
     "insert_evaluation_records",
-    "inspect_bigquery_schema",
+    "inspect_database_schema",
     "main",
     "normalize_evaluation_records",
     "read_evaluations_by_user",
     "read_gcs_folder_recursive",
-    "render_create_tables_sql",
+    "resolve_database_connection",
 ]
 
 

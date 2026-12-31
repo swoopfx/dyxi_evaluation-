@@ -6,7 +6,7 @@ What:
 
 Why:
     Ensures FastAPI routes, middleware, and security helpers read the exact same
-    `.env`-backed settings object as the GCS, LiteLLM, and BigQuery modules,
+    `.env`-backed settings object as the GCS, LiteLLM, and database modules,
     eliminating configuration drift.
 """
 

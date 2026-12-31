@@ -4,16 +4,15 @@
 
 .DESCRIPTION
     Reads the project root `.env` file without printing secret values:
-      1. Creates/updates the 4 Secret Manager secrets (`gemini-api-key`,
-         `openai-api-key`, `deepseek-api-key`, `dyxi-api-key`) using raw UTF-8
-         bytes (no BOM, no trailing newline).
-      2. Grants `roles/secretmanager.secretAccessor` on those secrets to the
-         Service Account attached to your Cloud Run service.
+      1. Ensures the Cloud Run runtime Service Account exists (creates it with
+         `roles/cloudsql.client` and `roles/storage.objectViewer` if missing).
+      2. Creates/updates populated Secret Manager secrets (`gemini-api-key`,
+         `openai-api-key`, `deepseek-api-key`, `dyxi-api-key`, plus `dyxi-database-url`
+         or `dyxi-db-password`) using raw UTF-8 bytes (no BOM, no trailing newline)
+         and grants `roles/secretmanager.secretAccessor`.
       3. Runs `gcloud run services update` (and optionally `gcloud run jobs update`)
-         to apply all non-secret `.env` variables via `--update-env-vars` (skipping
-         Cloud Run-reserved `PORT` and container-managed `HOST`,
-         `GCS_CREDENTIALS_PATH`, `DOCLING_ARTIFACTS_PATH`) and binds all 4 secrets
-         via `--update-secrets`.
+         applying non-secret `.env` variables, Secret Manager bindings, and optional
+         `--set-cloudsql-instances` when `DB_INSTANCE_CONNECTION_NAME` is configured.
 
 .EXAMPLE
     .\scripts\sync_env_to_cloud_run.ps1 -DryRun
@@ -25,7 +24,7 @@
 [CmdletBinding()]
 param(
     [string]$ProjectId = "",
-    [string]$Region = "",
+    [string]$Region = "europe-west4",
     [string]$ServiceName = "dyxi-ingest",
     [string]$BootstrapJobName = "dyxi-ingest-bootstrap",
     [string]$RuntimeSa = "",
@@ -82,7 +81,6 @@ if (-not (Test-Path $EnvFile)) {
     throw "Root .env file not found at: $EnvFile"
 }
 
-# Parse KEY=VALUE pairs from `.env` (preserving insertion order).
 $EnvMap = [ordered]@{}
 foreach ($line in Get-Content $EnvFile) {
     $trimmed = $line.Trim()
@@ -96,28 +94,25 @@ foreach ($line in Get-Content $EnvFile) {
 }
 
 if (-not $ProjectId) {
-    $ProjectId = if ($EnvMap["BQ_PROJECT_ID"]) { $EnvMap["BQ_PROJECT_ID"] } else { $EnvMap["GCS_PROJECT_ID"] }
-}
-if (-not $Region) {
-    $Region = if ($EnvMap["BQ_LOCATION"]) { $EnvMap["BQ_LOCATION"] } else { "europe-west4" }
+    $ProjectId = $EnvMap["GCS_PROJECT_ID"]
 }
 if (-not $ProjectId) {
-    throw "ProjectId is required. Pass -ProjectId or set BQ_PROJECT_ID in .env."
+    throw "ProjectId is required. Pass -ProjectId or set GCS_PROJECT_ID in .env."
 }
 
-# Map `.env` secret keys -> Google Cloud Secret Manager IDs (matches config.py & cloudbuild.yaml).
+# Map `.env` secret keys -> Google Cloud Secret Manager IDs (matches config.py).
 $SecretKeyMap = [ordered]@{
     "GEMINI_API_KEY"   = "gemini-api-key"
     "OPENAI_API_KEY"   = "openai-api-key"
     "DEEPSEEK_API_KEY" = "deepseek-api-key"
     "API_KEY"          = "dyxi-api-key"
+    "DATABASE_URL"     = "dyxi-database-url"
+    "DB_PASSWORD"      = "dyxi-db-password"
 }
 
-# Variables that must NOT be overwritten via Cloud Run `--update-env-vars`:
-#   - PORT: reserved and injected automatically by Cloud Run
-#   - HOST: container binds 0.0.0.0 inside Dockerfile
-#   - GCS_CREDENTIALS_PATH: Cloud Run uses built-in Service Account (ADC)
-#   - DOCLING_ARTIFACTS_PATH: Dockerfile pre-bakes models to /app/models/docling
+# Variables excluded from Cloud Run `--update-env-vars`:
+#   - PORT / HOST / GCS_CREDENTIALS_PATH / DOCLING_ARTIFACTS_PATH: Cloud Run / container owned
+#   - All secret keys: synced securely through Secret Manager
 $ExcludedEnvVars = @(
     "PORT",
     "HOST",
@@ -142,6 +137,7 @@ foreach ($entry in $SecretKeyMap.GetEnumerator()) {
     }
 }
 $SecretsArg = $SecretBindings -join ","
+$CloudSqlInstance = $EnvMap["DB_INSTANCE_CONNECTION_NAME"]
 
 $ServiceExists = $false
 if (-not $DryRun) {
@@ -170,6 +166,7 @@ Write-Host "  Project ID       : $ProjectId"
 Write-Host "  Region           : $Region"
 Write-Host "  Cloud Run Service: $ServiceName"
 Write-Host "  Runtime SA       : $RuntimeSa"
+Write-Host "  Cloud SQL Socket : $(if ($CloudSqlInstance) { $CloudSqlInstance } else { '(none — TCP / DATABASE_URL)' })"
 Write-Host "  Secrets to sync  : $($SecretBindings.Count)"
 Write-Host "  Env vars to sync : $($EnvPairs.Count)"
 Write-Host ""
@@ -192,21 +189,17 @@ if (-not $DryRun) {
                 "--display-name=dyxi-ingest Cloud Run Runtime SA"
             ) -ErrorMessage "Failed creating service account '$RuntimeSa'"
 
-            # Wait briefly for GCP IAM eventual consistency before binding policies.
             Write-Host "Waiting 5s for GCP IAM propagation..."
             Start-Sleep -Seconds 5
 
-            # Grant baseline BigQuery ADC roles on the project.
-            foreach ($role in @("roles/bigquery.user", "roles/bigquery.dataEditor", "roles/bigquery.jobUser")) {
-                Invoke-GcloudChecked -Arguments @(
-                    "projects", "add-iam-policy-binding", $ProjectId,
-                    "--member=serviceAccount:$RuntimeSa",
-                    "--role=$role",
-                    "--quiet"
-                ) -ErrorMessage "Failed granting $role to $RuntimeSa"
-            }
+            # Grant Cloud SQL Client role for Cloud Run Unix socket connectivity.
+            Invoke-GcloudChecked -Arguments @(
+                "projects", "add-iam-policy-binding", $ProjectId,
+                "--member=serviceAccount:$RuntimeSa",
+                "--role=roles/cloudsql.client",
+                "--quiet"
+            ) -ErrorMessage "Failed granting roles/cloudsql.client to $RuntimeSa"
 
-            # Grant read-only GCS bucket access if GCS_BUCKET_NAME is configured.
             $GcsBucket = $EnvMap["GCS_BUCKET_NAME"]
             if ($GcsBucket) {
                 $BucketProbe = Invoke-GcloudProbe -Arguments @(
@@ -233,7 +226,7 @@ foreach ($entry in $SecretKeyMap.GetEnumerator()) {
     $secretVal = $EnvMap[$envKey]
 
     if (-not $secretVal) {
-        Write-Warning "Skipping $envKey ($secretId): empty in .env"
+        Write-Host "Skipping $envKey ($secretId): empty in .env" -ForegroundColor DarkGray
         continue
     }
 
@@ -242,14 +235,12 @@ foreach ($entry in $SecretKeyMap.GetEnumerator()) {
         continue
     }
 
-    # Create secret container if it does not yet exist.
     $SecretProbe = Invoke-GcloudProbe -Arguments @("secrets", "describe", $secretId, "--project", $ProjectId)
     if ($SecretProbe.ExitCode -ne 0) {
         Write-Host "Creating Secret Manager secret '$secretId'..."
         Invoke-GcloudChecked -Arguments @("secrets", "create", $secretId, "--project", $ProjectId, "--replication-policy=automatic") -ErrorMessage "Failed creating secret '$secretId'"
     }
 
-    # Write raw UTF-8 bytes without BOM or trailing newline to a temp file and upload.
     $tmpFile = [System.IO.Path]::GetTempFileName()
     try {
         [System.IO.File]::WriteAllText($tmpFile, $secretVal, $Utf8NoBom)
@@ -260,8 +251,6 @@ foreach ($entry in $SecretKeyMap.GetEnumerator()) {
         if (Test-Path $tmpFile) { Remove-Item -Force $tmpFile }
     }
 
-    # Grant the Cloud Run runtime service account read access to this secret (retry briefly for IAM propagation).
-    $Bound = $false
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         $IamProbe = Invoke-GcloudProbe -Arguments @(
             "secrets", "add-iam-policy-binding", $secretId,
@@ -270,10 +259,7 @@ foreach ($entry in $SecretKeyMap.GetEnumerator()) {
             "--role=roles/secretmanager.secretAccessor",
             "--quiet"
         )
-        if ($IamProbe.ExitCode -eq 0) {
-            $Bound = $true
-            break
-        }
+        if ($IamProbe.ExitCode -eq 0) { break }
         if ($attempt -lt 3) {
             Start-Sleep -Seconds 3
         }
@@ -292,6 +278,9 @@ $ServiceUpdateArgs = @(
 )
 if ($SecretsArg) {
     $ServiceUpdateArgs += @("--update-secrets", $SecretsArg)
+}
+if ($CloudSqlInstance) {
+    $ServiceUpdateArgs += @("--set-cloudsql-instances", $CloudSqlInstance)
 }
 
 if ($SecretsOnly) {
@@ -329,7 +318,6 @@ else {
     Invoke-GcloudChecked -Arguments $ServiceUpdateArgs -ErrorMessage "gcloud run services update failed"
 }
 
-# Optional Step 4: Keep the one-time bootstrap Cloud Run Job in sync too.
 if ($UpdateBootstrapJob) {
     $JobUpdateArgs = @(
         "run", "jobs", "update", $BootstrapJobName,
@@ -339,6 +327,9 @@ if ($UpdateBootstrapJob) {
     )
     if ($SecretsArg) {
         $JobUpdateArgs += @("--update-secrets", $SecretsArg)
+    }
+    if ($CloudSqlInstance) {
+        $JobUpdateArgs += @("--set-cloudsql-instances", $CloudSqlInstance)
     }
 
     if ($DryRun) {

@@ -6,9 +6,9 @@ What:
     XML boundary fencing, and strict LLM JSON response validation.
 
 Why:
-    Protects paid LLM/GCS/BigQuery operations against unauthorized access (Denial of
+    Protects paid LLM/GCS/database operations against unauthorized access (Denial of
     Wallet), JSON/memory DoS payloads, prompt-injection attacks from client data, and
-    malformed model responses before writing to BigQuery.
+    malformed model responses before writing to PostgreSQL or MySQL.
 """
 
 from __future__ import annotations
